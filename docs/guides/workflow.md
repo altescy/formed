@@ -111,6 +111,13 @@ def your_awesome_step(
   - Changes to these arguments won't trigger re-execution
   - Useful for runtime configuration that doesn't affect results (e.g., device selection, logging verbosity)
 
+### Reusing results
+
+The filesystem cache publishes a result only after the format finishes writing it.
+New entries live under `cache/v2/<fingerprint>/`. Earlier entries could contain incomplete
+streams, so the first run recomputes them. The old files and links from historical
+executions remain on disk.
+
 ### Step Runtime Context
 
 Steps can access runtime context and utilities during execution:

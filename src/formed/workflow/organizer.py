@@ -291,7 +291,6 @@ class FilesystemWorkflowOrganizer(WorkflowOrganizer):
             cache = execution_context.cache
 
             step_directory = self._get_step_directory(execution_info, step_info)
-            cache_directory = self._organizer.cache_directory / step_info.fingerprint
             result_path = step_directory / self._RESULT_FILENAME
 
             if (token := self._step_log_tokens.pop(step_info, None)) is not None:
@@ -311,8 +310,8 @@ class FilesystemWorkflowOrganizer(WorkflowOrganizer):
                         indent=2,
                         ensure_ascii=False,
                     )
-                if step_info in cache and not result_path.exists():
-                    result_path.symlink_to(cache_directory)
+                if isinstance(cache, FilesystemWorkflowCache) and step_info in cache and not result_path.exists():
+                    result_path.symlink_to(cache.get_step_cache_dir(step_info))
 
     def __init__(
         self,

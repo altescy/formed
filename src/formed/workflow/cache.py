@@ -23,10 +23,12 @@ Examples:
 
 """
 
+import shutil
+import tempfile
 from collections.abc import Iterator
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 from colt import Registrable
 from filelock import BaseFileLock, FileLock
@@ -226,7 +228,7 @@ class FilesystemWorkflowCache(WorkflowCache):
 
     Examples:
         >>> cache = FilesystemWorkflowCache(".formed/cache")
-        >>> cache[step_info] = result  # Writes to .formed/cache/<fingerprint>/
+        >>> cache[step_info] = result  # Writes to .formed/cache/v2/<fingerprint>/
         >>> if step_info in cache:
         ...     result = cache[step_info]  # Reads from disk
         >>> del cache[step_info]  # Removes cached result
@@ -234,47 +236,59 @@ class FilesystemWorkflowCache(WorkflowCache):
     Note:
         - Results persist across process restarts
         - Thread-safe via file locking
-        - Cache directory structure: {cache_dir}/{fingerprint}/
+        - Cache directory structure: {cache_dir}/v2/{fingerprint}/
         - Each step uses its Format for serialization
         - Suitable for production workflows
 
     """
 
-    _LOCK_FILENAME: ClassVar[str] = "__lock__"
-
     def __init__(self, directory: str | PathLike) -> None:
-        """Initialize filesystem cache.
-
-        Args:
-            directory: Root directory for cache storage. Created if doesn't exist.
-
-        """
-        self._directory = Path(directory)
+        # Earlier caches wrote directly into the target. A partial iterator
+        # there cannot be distinguished from a completed, shorter one.
+        self._directory = Path(directory) / "v2"
         self._directory.mkdir(parents=True, exist_ok=True)
 
-    def _get_step_cache_dir(self, step_info: "WorkflowStepInfo") -> Path:
+    def get_step_cache_dir(self, step_info: "WorkflowStepInfo") -> Path:
+        if not step_info.fingerprint.isalnum():
+            raise ValueError("Invalid cache fingerprint")
         return self._directory / step_info.fingerprint
 
     def _get_step_cache_lock(self, step_info: "WorkflowStepInfo") -> BaseFileLock:
-        return FileLock(str(self._get_step_cache_dir(step_info) / self._LOCK_FILENAME))
+        return FileLock(str(self.get_step_cache_dir(step_info).with_suffix(".lock")))
 
     def __getitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]") -> _T:
         with self._get_step_cache_lock(step_info):
-            step_cache_dir = self._get_step_cache_dir(step_info)
-            return cast(_T, step_info.format.read(step_cache_dir))
+            directory = self.get_step_cache_dir(step_info)
+            if not directory.is_dir():
+                raise KeyError(step_info)
+            return cast(_T, step_info.format.read(directory))
 
     def __setitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]", value: _T) -> None:
-        with self._get_step_cache_lock(step_info):
-            step_cache_dir = self._get_step_cache_dir(step_info)
-            step_cache_dir.mkdir(parents=True, exist_ok=True)
-            step_info.format.write(value, step_cache_dir)
+        target = self.get_step_cache_dir(step_info)
+        # Keep staging on the same filesystem. Formats may write multiple
+        # files or consume a generator that raises after yielding some rows.
+        with tempfile.TemporaryDirectory(dir=self._directory) as tmp:
+            staged = Path(tmp) / "new"
+            staged.mkdir()
+            step_info.format.write(value, staged)
+            with self._get_step_cache_lock(step_info):
+                previous = Path(tmp) / "previous"
+                if target.exists():
+                    target.rename(previous)
+                try:
+                    staged.rename(target)
+                except BaseException:
+                    if previous.exists():
+                        previous.rename(target)
+                    raise
 
     def __delitem__(self, step_info: "WorkflowStepInfo") -> None:
         with self._get_step_cache_lock(step_info):
-            step_cache_dir = self._get_step_cache_dir(step_info)
-            for path in step_cache_dir.glob("**/*"):
-                path.unlink()
-            step_cache_dir.rmdir()
+            directory = self.get_step_cache_dir(step_info)
+            if not directory.is_dir():
+                raise KeyError(step_info)
+            shutil.rmtree(directory)
 
     def __contains__(self, step_info: "WorkflowStepInfo") -> bool:
-        return self._get_step_cache_dir(step_info).exists()
+        with self._get_step_cache_lock(step_info):
+            return self.get_step_cache_dir(step_info).is_dir()
