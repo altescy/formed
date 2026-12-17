@@ -98,10 +98,8 @@ def your_awesome_step(
 - **`version`**: Manual version string for the step
   - When specified, AST-based change detection is disabled
   - Increment this when you want to force cache invalidation
-- **`deterministic`**: Flag indicating whether the step is deterministic
-  - Set to `False` to prevent caching (e.g., for steps with random behavior or side effects)
-- **`cacheable`**: Explicitly enable/disable caching (default: `True`)
-  - Use `False` for steps that should always re-execute
+- **`deterministic`** defaults to `True`. Use `False` when the same configuration can produce different values across runs. By default, steps that depend on this result also run again, including indirect consumers.
+- **`cacheable`** defaults to `None`, which applies the determinism rule. Set it to `False` to skip persistence for just this step. Set it to `True` to explicitly reuse a snapshot, even with changing inputs. Within a run, consumers can still share an uncached result.
 - **`format`**: Specify the serialization format for results
   - Can be a string (e.g., `"json"`, `"pickle"`) or a `Format` class instance
 

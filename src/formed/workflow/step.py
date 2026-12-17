@@ -288,11 +288,22 @@ class WorkflowStepInfo(Generic[WorkflowStepT]):
         return tuple(sorted(self.step_class.TAGS))
 
     @cached_property
+    def _has_stable_inputs(self) -> bool:
+        # Disabling persistence alone does not make a deterministic value
+        # volatile. Explicitly cached steps form a stable snapshot boundary.
+        if self.cacheable is True:
+            return True
+        if not self.deterministic:
+            return False
+        ignored = self.step_class.get_ignore_args()
+        return all(dep._has_stable_inputs for (key, *_), dep in self.dependencies if key not in ignored)
+
+    @cached_property
     def should_be_cached(self) -> bool:
         """Check if step should be cached. Works in both modes."""
         if isinstance(self.step, WorkflowStepArchive):
             return self.step.should_be_cached
-        return self.cacheable or (self.cacheable is None and self.deterministic)
+        return self.cacheable is not False and self._has_stable_inputs
 
     @cached_property
     def fingerprint(self) -> str:

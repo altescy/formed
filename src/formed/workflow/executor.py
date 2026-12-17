@@ -289,7 +289,7 @@ class DefaultWorkflowExecutor(WorkflowExecutor):
 
             result: T
 
-            if step_info in cache:
+            if step_info.should_be_cached and step_info in cache:
                 logger.info(f"Cached value found for step {step_info.name}")
                 result = cast(T, _restore_stream(cache[step_info]))
             elif step_info in temporary_cache:
@@ -464,7 +464,7 @@ class AsyncWorkflowExecutor(WorkflowExecutor):
             assert cache is not None
 
             fp = step_info.fingerprint
-            if step_info in cache:
+            if step_info.should_be_cached and step_info in cache:
                 logger.info(f"Cached value found for step {step_info.name}")
                 return _restore_stream(cache[step_info])
             if fp in temporary_cache:
