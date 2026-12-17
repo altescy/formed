@@ -32,13 +32,14 @@ Examples:
     ...     val_dataloader=val_loader,
     ...     callbacks=[
     ...         EvaluationCallback(my_evaluator),
-    ...         EarlyStoppingCallback(patience=5, metric="-loss"),
+    ...         EarlyStoppingCallback(patience=5, metric="-val/loss"),
     ...         MlflowCallback()
     ...     ]
     ... )
 
 """
 
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, Optional
@@ -46,6 +47,7 @@ from typing import TYPE_CHECKING, Generic, Optional
 from colt import Registrable
 from typing_extensions import Self
 
+from formed.integrations._early_stopping import EarlyStoppingDecision, EarlyStoppingMonitor
 from formed.workflow import use_step_logger, use_step_workdir
 
 from ..model import BaseTorchModel
@@ -221,19 +223,19 @@ class EarlyStoppingCallback(TorchTrainingCallback):
 
     Args:
         patience: Number of evaluations without improvement before stopping.
-        metric: Metric to monitor. Prefix with `-` to maximize (e.g., `"-loss"`),
-            or `+` to minimize (e.g., `"+error"`). Default is `"-loss"`.
+        metric: Metric to monitor. Prefix with `-` to minimize (e.g., `"-val/loss"`),
+            or `+` to maximize (e.g., `"+val/accuracy"`). Default is `"-train/loss"`.
 
     Examples:
         >>> # Stop if validation loss doesn't improve for 5 evaluations
         >>> callback = EarlyStoppingCallback(patience=5, metric="-val/loss")
         >>>
         >>> # Stop if accuracy doesn't improve for 3 evaluations
-        >>> callback = EarlyStoppingCallback(patience=3, metric="+accuracy")
+        >>> callback = EarlyStoppingCallback(patience=3, metric="+val/accuracy")
 
     Note:
-        The best model is saved to the step working directory and
-        automatically restored when training ends early or completes.
+        Each rank keeps a temporary checkpoint for this training run only.
+        Rank zero selects the best step for every rank.
 
     """
 
@@ -242,19 +244,20 @@ class EarlyStoppingCallback(TorchTrainingCallback):
         patience: int = 5,
         metric: str = "-train/loss",
     ) -> None:
-        self._patience = patience
-        self._metric = metric.lstrip("-+")
-        self._direction = -1 if metric.startswith("-") else 1
-        self._best_metric = -float("inf")
-        self._counter = 0
+        self._monitor = EarlyStoppingMonitor(metric, patience)
 
-    def _get_checkpoint_path(self) -> Path:
-        try:
-            workdir = use_step_workdir()
-        except RuntimeError:
-            # No workflow context, use current directory
-            workdir = Path(".")
-        return workdir / "best_state.pth"
+        self._checkpoint: tempfile.TemporaryDirectory[str] | None = None
+
+    def _save_best(self, state: TrainState) -> None:
+        import torch
+
+        if self._checkpoint is None:
+            try:
+                directory = use_step_workdir()
+            except RuntimeError:
+                directory = None
+            self._checkpoint = tempfile.TemporaryDirectory(prefix="best-", dir=directory)
+        torch.save(state.state_dict(), Path(self._checkpoint.name) / "state.pth")
 
     def on_training_start(
         self,
@@ -262,8 +265,10 @@ class EarlyStoppingCallback(TorchTrainingCallback):
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> None:
-        self._best_metric = -float("inf")
-        self._counter = 0
+        self._monitor.reset()
+        if self._checkpoint is not None:
+            self._checkpoint.cleanup()
+            self._checkpoint = None
 
     def on_eval_end(
         self,
@@ -278,40 +283,23 @@ class EarlyStoppingCallback(TorchTrainingCallback):
 
         logger = use_step_logger(__name__)
 
-        # For DDP: only rank 0 makes the early stopping decision
-        should_stop = False
-
+        decision = EarlyStoppingDecision.CONTINUE
         if trainer.distributor.is_main_process:
-            if prefix:
-                metrics = {f"{prefix}{key}": value for key, value in metrics.items()}
-            try:
-                metric = self._direction * metrics[self._metric]
-            except KeyError:
-                return
-            if metric > self._best_metric:
-                self._best_metric = metric
-                self._counter = 0
-                # Save state_dict for serialization efficiency
-                torch.save(state.state_dict(), self._get_checkpoint_path())
-                logger.info(f"New best model saved with {self._metric}={self._best_metric:.4f}")
-            else:
-                self._counter += 1
-                if self._counter >= self._patience:
-                    should_stop = True
+            decision = self._monitor.update(metrics, prefix)
+            if decision == EarlyStoppingDecision.SAVE:
+                logger.info("New best %s=%s", self._monitor.name, self._monitor.best)
 
-        # For DDP: broadcast the early stopping decision from rank 0 to all processes
+        # Even an unrelated notification must enter the same collective on
+        # every rank. No shared filesystem is required for restoration.
         if trainer.distributor.world_size > 1 and dist.is_initialized():
-            # Create a tensor for broadcasting
-            # Get device from model's first parameter
-            device = next(state.model.parameters()).device if list(state.model.parameters()) else torch.device("cpu")
-            should_stop_tensor = torch.tensor(1 if should_stop else 0, dtype=torch.int, device=device)
-            dist.broadcast(should_stop_tensor, src=0)
-            should_stop = bool(should_stop_tensor.item())
+            device = next(state.model.parameters(), torch.empty(0)).device
+            message = torch.tensor(decision.value, dtype=torch.int, device=device)
+            dist.broadcast(message, src=0)
+            decision = EarlyStoppingDecision(int(message.item()))
 
-        # Synchronize all processes before potentially raising StopEarly
-        trainer.distributor.barrier()
-
-        if should_stop:
+        if decision == EarlyStoppingDecision.SAVE:
+            self._save_best(state)
+        elif decision == EarlyStoppingDecision.STOP:
             raise StopEarly()
 
     def on_training_end(
@@ -321,33 +309,20 @@ class EarlyStoppingCallback(TorchTrainingCallback):
         state: TrainState,
     ) -> TrainState:
         import torch
-        import torch.distributed as dist
 
         logger = use_step_logger(__name__)
 
-        # Synchronize before loading best model
-        trainer.distributor.barrier()
-
-        # Load best model if it exists
-        if (checkpoint_path := self._get_checkpoint_path()).exists():
+        if self._checkpoint is None:
             if trainer.distributor.is_main_process:
-                logger.info("Loading best state from early stopping checkpoint.")
-                state_dict = torch.load(checkpoint_path, map_location="cpu")
-                state.load_state_dict(state_dict)
+                logger.warning(
+                    "No checkpoint saved for %s. Check the metric name and evaluation interval.", self._monitor.name
+                )
+            return state
 
-            # For DDP: broadcast the model state from rank 0 to all other processes
-            if trainer.distributor.world_size > 1 and dist.is_initialized():
-                # Broadcast model parameters
-                for param in state.model.parameters():
-                    dist.broadcast(param.data, src=0)
-                # Broadcast optimizer state
-                # Note: optimizer state broadcasting is complex, so we skip it for now
-                # Users can re-initialize optimizer if needed after loading best model
-                if trainer.distributor.is_main_process:
-                    logger.info("Broadcasted best model to all processes.")
-
-        # Synchronize after loading so all processes have the best model
-        trainer.distributor.barrier()
+        with self._checkpoint as directory:
+            logger.info("Loading best state from early stopping checkpoint.")
+            state.load_state_dict(torch.load(Path(directory) / "state.pth", map_location="cpu"))
+        self._checkpoint = None
         return state
 
 

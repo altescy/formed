@@ -429,9 +429,7 @@ from formed.integrations.torch import EarlyStoppingCallback
 
 callback = EarlyStoppingCallback(
     patience=5,              # Number of evaluations without improvement
-    metric="-loss",          # Metric to monitor (- prefix for minimization)
-    min_delta=0.0,          # Minimum change to qualify as improvement
-    restore_best_weights=True,  # Restore model to best state
+    metric="-val/loss",      # Use the full name emitted by the evaluator
 )
 
 trainer = TorchTrainer(
@@ -442,8 +440,11 @@ trainer = TorchTrainer(
 
 **Metric specification:**
 
-- Prefix with `-` for metrics to minimize (e.g., `"-loss"`)
-- No prefix for metrics to maximize (e.g., `"accuracy"`)
+- Prefix with `-` to minimize a metric. The default is `"-train/loss"` in Torch and Flax.
+- Use `+` or no sign to maximize a metric, for example `"+val/accuracy"`.
+- Include the configured train or validation prefix. Only improvements in this run
+  create a temporary checkpoint. If no checkpoint was saved, training ends with a
+  warning and keeps the current state.
 
 #### MlflowCallback
 
@@ -531,8 +532,19 @@ The distributor:
 
 - Wraps the model for distributed training
 - Handles device placement
-- Reduces metrics across devices
-- Manages process synchronization
+- Provides collective operations for reducing metrics and synchronizing processes
+
+The trainer calls your loader once per epoch and once per validation pass. For DDP,
+build each loader with `distributor.prepare_data_loader(...)` and call
+`loader.sampler.set_epoch(epoch)` on a shuffled distributed sampler. Distributed
+samplers may pad or drop examples when the dataset size is uneven. Evaluate on
+disjoint samples or account for padding when computing metrics.
+
+Evaluators are responsible for aggregation. For example, sum the loss totals and
+sample counts across ranks with `distributor.reduce(..., op="sum")`, then divide.
+All ranks must perform these operations in the same order. Rank zero selects the
+best step and each rank restores its own temporary state. See
+[the complete example](https://github.com/altescy/formed/blob/main/examples/torch/early_stopping.py).
 
 ## Workflow Integration
 
@@ -579,7 +591,7 @@ The `torch::train` workflow step trains a PyTorch model and caches the result:
         eval_strategy: 'epoch',
         callbacks: [
           { type: 'evaluation', evaluator: { type: 'my_evaluator' } },
-          { type: 'early_stopping', patience: 3, metric: '-loss' },
+          { type: 'early_stopping', patience: 3, metric: '-val/loss' },
         ],
       },
       train_dataset: { type: 'ref', ref: 'datamodule_and_instances.instances' },
@@ -719,6 +731,8 @@ train_loader = DataLoader(
     collator=datamodule.batch,
 )
 
+val_loader = DataLoader(sampler=BasicBatchSampler(batch_size=32), collator=datamodule.batch)
+
 # 5. Define evaluator
 class Evaluator:
     def __init__(self):
@@ -736,6 +750,9 @@ class Evaluator:
 
     def reset(self):
         self.accuracy.reset()
+
+    def clone(self):
+        return type(self)()
 
 # 6. Create model (can also be done from configuration)
 model = TextClassifier(
@@ -757,16 +774,16 @@ model = TextClassifier(
 # 7. Create trainer
 trainer = TorchTrainer(
     train_dataloader=train_loader,
+    val_dataloader=val_loader,
     engine=DefaultTorchTrainingEngine(
-        optimizer=torch.optim.Adam,
-        optimizer_params={"lr": 1e-3},
+        optimizer=lambda params: torch.optim.Adam(params, lr=1e-3),
         loss="loss",  # Extract loss from ClassifierOutput
     ),
     max_epochs=10,
     eval_strategy="epoch",
     callbacks=[
         EvaluationCallback(Evaluator()),
-        EarlyStoppingCallback(patience=3, metric="-loss"),
+        EarlyStoppingCallback(patience=3, metric="+val/accuracy"),
     ],
 )
 
@@ -795,8 +812,8 @@ state = trainer.train(model, train_instances, val_instances)
 
 - Use `DataParallelDistributor` for single-machine multi-GPU training
 - Use `DistributedDataParallelDistributor` for multi-machine training
-- Ensure batch size is divisible by number of GPUs
-- Only save checkpoints from main process (distributor.is_main_process)
+- Set batch size per rank and ensure every rank runs the same number of steps
+- Use the main process for shared exports
 
 ### Workflow Integration
 

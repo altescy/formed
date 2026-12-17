@@ -211,8 +211,11 @@ class TorchTrainer(
         logger = use_step_logger(__name__)
 
         # Set device context for ensure_torch_tensor
-        with use_device(self._distributor.device):
-            return self._train_impl(model, train_dataset, val_dataset, state, logger)
+        try:
+            with use_device(self._distributor.device):
+                return self._train_impl(model, train_dataset, val_dataset, state, logger)
+        finally:
+            self._distributor.cleanup()
 
     def _train_impl(
         self,
@@ -395,8 +398,5 @@ class TorchTrainer(
 
         for callback in self._callbacks:
             state = callback.on_training_end(self, model, state)
-
-        # Cleanup distributor resources (e.g., DDP process group)
-        self._distributor.cleanup()
 
         return state

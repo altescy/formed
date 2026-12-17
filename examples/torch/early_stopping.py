@@ -1,14 +1,14 @@
 """Example of using EarlyStoppingCallback with DDP.
 
 This example demonstrates how early stopping works with distributed training,
-including model broadcasting across processes.
+including partitioning the data and reducing loss across processes.
 
 To run this example:
     # Single process (for testing)
-    python examples/torch_early_stopping_example.py
+    python examples/torch/early_stopping.py
 
     # Multiple processes with DDP
-    torchrun --nproc_per_node=2 examples/torch_early_stopping_example.py --backend=gloo
+    torchrun --nproc_per_node=2 examples/torch/early_stopping.py --backend=gloo
 """
 
 import argparse
@@ -17,12 +17,12 @@ from typing import Optional
 import numpy as np
 import torch
 import torch.nn as nn
+from torch.utils.data.distributed import DistributedSampler
 from typing_extensions import Self
 
-from formed.integrations.ml.metrics import Average
 from formed.integrations.torch import (
+    BaseDistributor,
     BaseTorchModel,
-    DataLoader,
     DefaultTorchTrainingEngine,
     DistributedDataParallelDistributor,
     EarlyStoppingCallback,
@@ -54,23 +54,27 @@ class SimpleModel(BaseTorchModel):
 class SimpleEvaluator(IEvaluator):
     """Simple evaluator that tracks loss."""
 
-    def __init__(self) -> None:
-        self._loss_metric = Average("loss")
+    def __init__(self, distributor: BaseDistributor) -> None:
+        self.distributor = distributor
+        self.reset()
 
     def update(self, inputs, output):
         if output.get("loss") is not None:
-            self._loss_metric.update([output["loss"].item()])
+            count = len(inputs["labels"])
+            self._total += count * output["loss"].item()
+            self._count += count
 
     def compute(self):
-        return self._loss_metric.compute()
+        totals = torch.tensor([self._total, self._count], device=self.distributor.device)
+        total, count = self.distributor.reduce(totals, op="sum").tolist()
+        return {"loss": total / max(1, count)}
 
     def reset(self):
-        self._loss_metric.reset()
+        self._total = 0.0
+        self._count = 0
 
     def clone(self) -> Self:
-        evaluator = self.__class__()
-        evaluator._loss_metric = self._loss_metric.clone()
-        return evaluator
+        return type(self)(self.distributor)
 
 
 def create_dataset(num_samples: int, input_dim: int, seed: int = 42):
@@ -119,9 +123,20 @@ def main():
     # Create model
     model = SimpleModel(input_dim=10, hidden_dim=32)
 
-    # Create data loaders
-    train_loader = DataLoader(batch_size=args.batch_size, shuffle=True, collate_fn=collate_fn)
-    val_loader = DataLoader(batch_size=args.batch_size, shuffle=False, collate_fn=collate_fn)
+    # All ranks use the same epoch number but sample different indices.
+    # The example sizes divide evenly across the two ranks shown above.
+    epoch = 0
+
+    def train_loader(data):
+        nonlocal epoch
+        loader = distributor.prepare_data_loader(data, args.batch_size, shuffle=True, collate_fn=collate_fn)
+        if isinstance(loader.sampler, DistributedSampler):
+            loader.sampler.set_epoch(epoch)
+        epoch += 1
+        return loader
+
+    def val_loader(data):
+        return distributor.prepare_data_loader(data, args.batch_size, collate_fn=collate_fn)
 
     # Create trainer with early stopping
     trainer = TorchTrainer(
@@ -135,7 +150,7 @@ def main():
         eval_strategy="epoch",
         logging_strategy="epoch",
         callbacks=[
-            EvaluationCallback(SimpleEvaluator()),
+            EvaluationCallback(SimpleEvaluator(distributor)),
             EarlyStoppingCallback(patience=args.patience, metric="-val/loss"),
         ],
     )
