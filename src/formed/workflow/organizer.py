@@ -52,6 +52,7 @@ from formed.common.logutils import (
     _current_log_capture,
     install_log_capture,
 )
+from formed.types import JsonValue
 
 from .cache import FilesystemWorkflowCache, MemoryWorkflowCache, WorkflowCache
 from .callback import MultiWorkflowCallback, WorkflowCallback
@@ -115,6 +116,16 @@ class MemoryWorkflowOrganizer(WorkflowOrganizer):
         super().__init__(MemoryWorkflowCache(), callbacks)
 
 
+def _child_directory(parent: Path, name: str) -> Path:
+    """Keep execution IDs and step names within their managed directory."""
+    if not name or name in (".", "..") or "/" in name or "\\" in name or Path(name).name != name:
+        raise ValueError(f"Expected a single directory name, got {name!r}")
+    child = parent / name
+    if child.is_symlink():
+        raise ValueError(f"Managed directory cannot be a symlink: {child}")
+    return child
+
+
 @WorkflowOrganizer.register("filesystem")
 class FilesystemWorkflowOrganizer(WorkflowOrganizer):
     _CACHE_DIRNAME: ClassVar[str] = "cache"
@@ -149,7 +160,7 @@ class FilesystemWorkflowOrganizer(WorkflowOrganizer):
         def _get_execution_directory(self, execution_info: "WorkflowExecutionInfo") -> Path:
             if execution_info.id is None:
                 raise ValueError("Execution ID is not set")
-            return self._organizer.executions_directory / execution_info.id
+            return self._organizer._execution_directory(execution_info.id)
 
         def _get_step_directory(
             self,
@@ -157,7 +168,8 @@ class FilesystemWorkflowOrganizer(WorkflowOrganizer):
             step_info: "WorkflowStepInfo",
         ) -> Path:
             execution_directory = self._get_execution_directory(execution_info)
-            return execution_directory / self._STEPS_DIRNAME / step_info.name
+            steps = _child_directory(execution_directory, self._STEPS_DIRNAME)
+            return _child_directory(steps, step_info.name)
 
         def on_execution_start(
             self,
@@ -168,6 +180,8 @@ class FilesystemWorkflowOrganizer(WorkflowOrganizer):
                 execution_info.id = self._generate_new_execution_id()
 
             execution_directory = self._get_execution_directory(execution_info)
+            for step_info in execution_info.graph:
+                self._get_step_directory(execution_info, step_info)
             execution_directory.mkdir(parents=True, exist_ok=True)
 
             install_log_capture()
@@ -336,19 +350,34 @@ class FilesystemWorkflowOrganizer(WorkflowOrganizer):
 
     @property
     def executions_directory(self) -> Path:
-        return self._directory / self._EXECUTIONS_DIRNAME
+        return _child_directory(self._directory, self._EXECUTIONS_DIRNAME)
+
+    def _execution_directory(self, execution_id: WorkflowExecutionID) -> Path:
+        return _child_directory(self.executions_directory, execution_id)
+
+    def get_execution_json(self, execution_id: WorkflowExecutionID) -> dict[str, JsonValue] | None:
+        """Inspect an execution record without importing modules or restoring Python objects."""
+        path = self._execution_directory(execution_id) / self._Callback._EXECUTION_FILENAME
+        if path.is_symlink():
+            raise ValueError("Execution record cannot be a symlink")
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text())
+        # The workflow encoder can wrap execution.json in a typed container.
+        # Unwrap only the outer record, leaving all nested values as JSON.
+        if isinstance(data, dict) and data.get("__python_type__") == "container":
+            data = data.get("__python_value__")
+        if not isinstance(data, dict):
+            raise ValueError("Invalid workflow execution record")
+        return data
 
     def get(self, execution_id: WorkflowExecutionID) -> Optional[WorkflowExecutionContext]:
-        execution_directory = self.executions_directory / execution_id
-        if not execution_directory.exists():
+        """Restore a trusted execution, including its serialized Python objects."""
+        data = self.get_execution_json(execution_id)
+        if data is None:
             return None
-
-        execution_path = execution_directory / self._Callback._EXECUTION_FILENAME
-        if not execution_path.exists():
-            return None
-
-        # Use helper method to load execution info
-        execution_info = WorkflowExecutionInfo.from_json(json.loads(execution_path.read_text()))
+        execution_directory = self._execution_directory(execution_id)
+        execution_info = WorkflowExecutionInfo.from_json(data)
 
         # Use helper method to load execution state
         state_path = execution_directory / self._Callback._STATE_FILENAME
@@ -362,11 +391,11 @@ class FilesystemWorkflowOrganizer(WorkflowOrganizer):
         return WorkflowExecutionContext(execution_info, execution_state, self.cache, self.callback)
 
     def exists(self, execution_id: WorkflowExecutionID) -> bool:
-        execution_directory = self.executions_directory / execution_id
+        execution_directory = self._execution_directory(execution_id)
         return execution_directory.exists()
 
     def remove(self, execution_id: WorkflowExecutionID) -> None:
-        execution_directory = self.executions_directory / execution_id
+        execution_directory = self._execution_directory(execution_id)
         if not execution_directory.exists():
             return
 

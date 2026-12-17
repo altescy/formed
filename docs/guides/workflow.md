@@ -122,6 +122,14 @@ distance between their read positions. The async executor buffers the full strea
 A cancelled async step cancels the execution unless another step failed, in which
 case the failure takes precedence.
 
+### Inspecting execution records
+
+Use a single directory name for each filesystem execution ID and step name.
+`FilesystemWorkflowOrganizer.get_execution_json(execution_id)` returns the raw JSON
+record, including metadata and the archived graph, or `None` if it is missing.
+Use this method to inspect records without constructing Python objects. Reserve
+`get()` and artifact loading for trusted records, as they can restore pickled values.
+
 ### Step Runtime Context
 
 Steps can access runtime context and utilities during execution:
