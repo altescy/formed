@@ -27,6 +27,23 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
 
+      - name: Smoke test the base installation
+        run: |
+          uv sync --locked --no-dev
+          .venv/bin/formed --help
+          .venv/bin/python - <<'PY'
+          from formed import workflow
+
+          @workflow.step("increment", version="1")
+          def increment(x: int) -> int:
+              return x + 1
+
+          graph = workflow.WorkflowGraph.from_config({"steps": {"result": {"type": "increment", "x": 1}}})
+          cache = workflow.MemoryWorkflowCache()
+          workflow.DefaultWorkflowExecutor()(graph, cache=cache)
+          assert cache[graph["result"]] == 2
+          PY
+
       - name: Install dependencies
         run: uv sync --dev --all-extras
 
