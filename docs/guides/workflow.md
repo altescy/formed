@@ -119,6 +119,8 @@ executions remain on disk.
 Each consumer gets a separate iterator. The sequential executor can stream uncached
 results lazily. When several consumers share a stream, memory use grows with the
 distance between their read positions. The async executor buffers the full stream.
+A cancelled async step cancels the execution unless another step failed, in which
+case the failure takes precedence.
 
 ### Step Runtime Context
 

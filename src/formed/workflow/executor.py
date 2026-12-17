@@ -364,7 +364,7 @@ class DefaultWorkflowExecutor(WorkflowExecutor):
                         else:
                             temporary_cache[step_info] = result
                             result = cast(T, restore_stream(result))
-                except KeyboardInterrupt:
+                except (asyncio.CancelledError, KeyboardInterrupt):
                     step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.CANCELED)
                     step_context = dataclasses.replace(step_context, state=step_state)
                     raise
@@ -397,7 +397,7 @@ class DefaultWorkflowExecutor(WorkflowExecutor):
 
             ctx.run(execute)
 
-        except KeyboardInterrupt:
+        except (asyncio.CancelledError, KeyboardInterrupt):
             execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.CANCELED)
             execution_context = dataclasses.replace(execution_context, state=execution_state)
             raise
@@ -549,11 +549,7 @@ class AsyncWorkflowExecutor(WorkflowExecutor):
                         cache[step_info] = result
                     elif not step_info.name.endswith("!"):
                         temporary_cache[fp] = result
-                except asyncio.CancelledError:
-                    step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.CANCELED)
-                    step_context = dataclasses.replace(step_context, state=step_state)
-                    raise
-                except KeyboardInterrupt:
+                except (asyncio.CancelledError, KeyboardInterrupt):
                     step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.CANCELED)
                     step_context = dataclasses.replace(step_context, state=step_state)
                     raise
@@ -599,18 +595,15 @@ class AsyncWorkflowExecutor(WorkflowExecutor):
         token = _EXECUTION_CONTEXT.set(execution_context)
         tasks = [asyncio.create_task(_run_step(step_info)) for step_info in execution_info.graph]
         try:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-            first_exception: Optional[BaseException] = None
-            for result in results:
-                if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
-                    first_exception = result
-                    break
-
-            if first_exception is not None:
-                execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.FAILURE)
-                execution_context = dataclasses.replace(execution_context, state=execution_state)
-                raise first_exception
+            # A real failure takes precedence over cancellation of another
+            # step. A cancelled child alone must not complete the workflow.
+            for task in tasks:
+                if not task.cancelled() and (error := task.exception()) is not None:
+                    raise error
+            if any(task.cancelled() for task in tasks):
+                raise asyncio.CancelledError()
         except (asyncio.CancelledError, KeyboardInterrupt):
             execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.CANCELED)
             execution_context = dataclasses.replace(execution_context, state=execution_state)
@@ -625,7 +618,9 @@ class AsyncWorkflowExecutor(WorkflowExecutor):
         finally:
             execution_state = dataclasses.replace(execution_state, finished_at=datetime.datetime.now())
             execution_context = dataclasses.replace(execution_context, state=execution_state)
-            callback.on_execution_end(execution_context)
-            _EXECUTION_CONTEXT.reset(token)
+            try:
+                callback.on_execution_end(execution_context)
+            finally:
+                _EXECUTION_CONTEXT.reset(token)
 
         return dataclasses.replace(execution_context, state=execution_state)

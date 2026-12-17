@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any
@@ -11,6 +12,7 @@ from formed.workflow import (
     FilesystemWorkflowCache,
     MemoryWorkflowCache,
     WorkflowCallback,
+    WorkflowExecutionStatus,
     WorkflowExecutor,
     WorkflowGraph,
     step,
@@ -157,3 +159,23 @@ def test_cache_policy_distinguishes_persistence_from_determinism() -> None:
     assert not graph["changing"].should_be_cached
     assert graph["snapshot"].should_be_cached
     assert graph["stable"].should_be_cached
+
+
+@pytest.mark.parametrize("executor", [DefaultWorkflowExecutor, AsyncWorkflowExecutor])
+def test_child_cancellation_ends_execution_once(executor: type[WorkflowExecutor]) -> None:
+    ended = []
+
+    class Status(WorkflowCallback):
+        def on_execution_end(self, execution_context):
+            ended.append(execution_context.state.status)
+
+    name = executor.__name__ + "::cancel"
+
+    @step(name)
+    async def cancel() -> int:
+        raise asyncio.CancelledError()
+
+    graph = WorkflowGraph.from_config({"steps": {"child": {"type": name}}})
+    with pytest.raises(asyncio.CancelledError):
+        executor()(graph, callback=Status())
+    assert ended == [WorkflowExecutionStatus.CANCELED]
