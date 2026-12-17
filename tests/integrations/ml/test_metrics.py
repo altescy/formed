@@ -1244,3 +1244,14 @@ class TestRankingMetrics:
         )
         result = metric.compute()
         assert result == {"mean_average_precision": 1.0}
+
+
+@pytest.mark.parametrize("average", ["micro", "macro"])
+def test_multilabel_accuracy_is_independent_of_batching(average) -> None:
+    metric = MultilabelAccuracy(mode="samples", average=average)
+    metric.update(ClassificationInput([["A"], []], [["A"], ["B"]]))
+    assert metric.compute()["accuracy"] == 0.75
+    metric.reset()
+    metric.update(ClassificationInput([[]], [["B"]]))
+    metric.update(ClassificationInput([["A"]], [["A"]]))
+    assert metric.compute()["accuracy"] == 0.75

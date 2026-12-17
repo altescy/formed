@@ -885,75 +885,35 @@ class MultilabelAccuracy(MultilabelClassificationMetric[LabelT], Generic[LabelT]
         self._mode = mode
         self._average = average
 
-        if mode == "subset":
-            # For subset accuracy, track exact matches
-            self._exact_matches = 0
-            self._total_instances = 0
-        else:
-            # For samples mode, track label-wise statistics
-            self._correct: dict[LabelT, int] = defaultdict(int)
-            self._total: dict[LabelT, int] = defaultdict(int)
+        self.reset()
 
     def reset(self) -> None:
-        if self._mode == "subset":
-            self._exact_matches = 0
-            self._total_instances = 0
-        else:
-            self._correct = defaultdict(int)
-            self._total = defaultdict(int)
+        self._total_instances = 0
+        self._exact_matches = 0
+        self._labels: set[LabelT] = set()
+        self._errors = 0
 
     def update(self, inputs: ClassificationInput[Sequence[LabelT]]) -> None:
-        predictions = inputs.predictions
-        targets = inputs.targets
-        assert len(predictions) == len(targets), "Predictions and targets must have the same length"
-
-        if self._mode == "subset":
-            # Subset accuracy: exact match of label sets
-            for pred_labels, target_labels in zip(predictions, targets):
-                if set(pred_labels) == set(target_labels):
-                    self._exact_matches += 1
-                self._total_instances += 1
-        else:
-            # Sample-wise accuracy: count label matches
-            # Get all labels that appear in any prediction or target
-            all_labels: set[LabelT] = set()
-            for pred_labels, target_labels in zip(predictions, targets):
-                all_labels.update(pred_labels)
-                all_labels.update(target_labels)
-
-            # For each instance, check each label
-            for pred_labels, target_labels in zip(predictions, targets):
-                pred_set = set(pred_labels)
-                target_set = set(target_labels)
-
-                for label in all_labels:
-                    # Correct if presence matches: both have it or both don't
-                    if (label in pred_set) == (label in target_set):
-                        self._correct[label] += 1
-                    self._total[label] += 1
+        if len(inputs.predictions) != len(inputs.targets):
+            raise ValueError("Predictions and targets must have the same length")
+        for prediction, target in zip(inputs.predictions, inputs.targets):
+            predicted, expected = set(prediction), set(target)
+            self._total_instances += 1
+            if self._mode == "subset":
+                self._exact_matches += predicted == expected
+            else:
+                self._labels.update(predicted, expected)
+                self._errors += len(predicted ^ expected)
 
     def compute(self) -> dict[str, float]:
         if self._mode == "subset":
-            # Subset accuracy: fraction of exact matches
-            accuracy = self._exact_matches / self._total_instances if self._total_instances > 0 else 0.0
-            return {"accuracy": accuracy}
-        else:
-            # Sample-wise accuracy with micro or macro averaging
-            if self._average == "micro":
-                total_correct = sum(self._correct.values())
-                total_count = sum(self._total.values())
-                accuracy = total_correct / total_count if total_count > 0 else 0.0
-                return {"accuracy": accuracy}
-            elif self._average == "macro":
-                accuracies = []
-                for label in self._total.keys():
-                    correct = self._correct[label]
-                    total = self._total[label]
-                    accuracies.append(correct / total if total > 0 else 0.0)
-                macro_accuracy = sum(accuracies) / len(accuracies) if accuracies else 0.0
-                return {"accuracy": macro_accuracy}
-            else:
-                raise ValueError(f"Unknown average type: {self._average}")
+            return {"accuracy": self._exact_matches / max(1, self._total_instances)}
+        if self._average not in ("micro", "macro"):
+            raise ValueError(f"Unknown average type: {self._average}")
+        # Each label has the same denominator, so micro and macro agree.
+        # Labels first seen in later batches were true negatives previously.
+        count = self._total_instances * len(self._labels)
+        return {"accuracy": (count - self._errors) / count if count else 0.0}
 
 
 @BaseMetric.register("multilabel_fbeta")
