@@ -216,6 +216,13 @@ class TokenSequenceInput(Generic[LabelT]):
     mask: Sequence[Sequence[bool]]
     loss: float | None = None
 
+    def validate(self) -> None:
+        if not (len(self.predictions) == len(self.targets) == len(self.mask)):
+            raise ValueError("Token sequence predictions, targets, and masks must have matching batch sizes")
+        for predictions, targets, mask in zip(self.predictions, self.targets, self.mask):
+            if not (len(predictions) == len(targets) == len(mask)):
+                raise ValueError("Token sequence predictions, targets, and masks must have matching lengths")
+
 
 class TokenSequenceMetric(BaseMetric[TokenSequenceInput[LabelT]], Generic[LabelT], abc.ABC):
     """Base class for metrics over padded token sequences."""
@@ -239,6 +246,7 @@ class TokenSequenceLoss(TokenSequenceMetric[LabelT], Generic[LabelT]):
     def update(self, inputs: TokenSequenceInput[LabelT]) -> None:
         if inputs.loss is None:
             raise ValueError("TokenSequenceLoss requires TokenSequenceInput.loss")
+        inputs.validate()
         token_count = sum(sum(row) for row in inputs.mask)
         self._total += inputs.loss * token_count
         self._token_count += token_count
@@ -261,9 +269,8 @@ class TokenSequenceAccuracy(TokenSequenceMetric[LabelT], Generic[LabelT]):
         self._total = 0
 
     def update(self, inputs: TokenSequenceInput[LabelT]) -> None:
+        inputs.validate()
         for predictions, targets, mask in zip(inputs.predictions, inputs.targets, inputs.mask):
-            if not (len(predictions) == len(targets) == len(mask)):
-                raise ValueError("Token sequence predictions, targets, and masks must have matching lengths")
             for prediction, target, valid in zip(predictions, targets, mask):
                 if valid:
                     self._correct += prediction == target
@@ -287,9 +294,8 @@ class TokenSequenceExactMatch(TokenSequenceMetric[LabelT], Generic[LabelT]):
         self._total = 0
 
     def update(self, inputs: TokenSequenceInput[LabelT]) -> None:
+        inputs.validate()
         for predictions, targets, mask in zip(inputs.predictions, inputs.targets, inputs.mask):
-            if not (len(predictions) == len(targets) == len(mask)):
-                raise ValueError("Token sequence predictions, targets, and masks must have matching lengths")
             self._correct += all(
                 not valid or prediction == target for prediction, target, valid in zip(predictions, targets, mask)
             )

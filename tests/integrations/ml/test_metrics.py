@@ -1255,3 +1255,14 @@ def test_multilabel_accuracy_is_independent_of_batching(average) -> None:
     metric.update(ClassificationInput([[]], [["B"]]))
     metric.update(ClassificationInput([["A"]], [["A"]]))
     assert metric.compute()["accuracy"] == 0.75
+
+
+@pytest.mark.parametrize("metric_type", [TokenSequenceAccuracy, TokenSequenceExactMatch, TokenSequenceLoss])
+def test_invalid_sequences_leave_metrics_unchanged(metric_type) -> None:
+    metric = metric_type()
+    metric.update(TokenSequenceInput([[1]], [[1]], [[True]], loss=1.0))
+    before = metric.compute()
+    for predictions in ([[0]], [[0], [1, 2]]):
+        with pytest.raises(ValueError, match="matching"):
+            metric.update(TokenSequenceInput(predictions, [[1], [2]], [[True], [True]], loss=2.0))
+        assert metric.compute() == before
