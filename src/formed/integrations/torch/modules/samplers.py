@@ -546,7 +546,8 @@ class EnoughFinishedHypothesesTerminationPolicy(BaseBeamSearchTerminationPolicy)
     """Terminate once enough hypotheses have finished, without a score guarantee."""
 
     def forward(self, context: BeamSearchTerminationContext) -> torch.Tensor:
-        return context.finished.sum(dim=-1) >= context.num_return_sequences
+        completed = context.finished & torch.isfinite(context.sequence_scores)
+        return context.finished.all(dim=-1) | (completed.sum(dim=-1) >= context.num_return_sequences)
 
 
 @BaseBeamSearchTerminationPolicy.register("score_bound")
@@ -554,11 +555,12 @@ class ScoreBoundTerminationPolicy(BaseBeamSearchTerminationPolicy):
     """Terminate when unfinished hypotheses cannot enter the requested n-best."""
 
     def forward(self, context: BeamSearchTerminationContext) -> torch.Tensor:
-        enough_finished = context.finished.sum(dim=-1) >= context.num_return_sequences
-        finished_scores = context.ranking_scores.masked_fill(~context.finished, -torch.inf)
+        completed = context.finished & torch.isfinite(context.sequence_scores)
+        enough_finished = completed.sum(dim=-1) >= context.num_return_sequences
+        finished_scores = context.ranking_scores.masked_fill(~completed, -torch.inf)
         threshold = finished_scores.topk(context.num_return_sequences, dim=-1).values[:, -1]
         unfinished_upper_bound = context.upper_bound_scores.masked_fill(context.finished, -torch.inf).max(dim=-1).values
-        return enough_finished & (threshold >= unfinished_upper_bound)
+        return context.finished.all(dim=-1) | (enough_finished & (threshold >= unfinished_upper_bound))
 
 
 class SequenceTerminationReason(enum.IntEnum):
@@ -1032,6 +1034,8 @@ class BeamSearchSequenceSampler(
 
             num_candidates = scores.size(-1)
             total_scores = sequence_scores.unsqueeze(-1) + candidate_log_probs
+            # An exhausted prefix cannot compete with a completed hypothesis.
+            total_scores.masked_fill_(dead_end.unsqueeze(-1), -torch.inf)
             candidate_lengths = lengths.unsqueeze(-1) + (~carried).long().unsqueeze(-1)
             candidate_lengths = candidate_lengths.expand_as(total_scores)
             candidate_finished = carried.unsqueeze(-1).expand_as(total_scores)
