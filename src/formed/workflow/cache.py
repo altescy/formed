@@ -35,7 +35,7 @@ from filelock import BaseFileLock, FileLock
 
 from formed.common.dataset import Dataset
 
-from .utils import BufferedAsyncIteratorState, BufferedSyncIteratorState
+from .utils import restore_stream
 
 if TYPE_CHECKING:
     from .step import WorkflowStep, WorkflowStepInfo
@@ -179,15 +179,9 @@ class MemoryWorkflowCache(WorkflowCache):
     class _IteratorWrapper(Generic[_U]):
         def __init__(self, iterator: Iterator[_U]) -> None:
             self._dataset = Dataset.from_iterable(iterator)
-            self._iterator: Iterator[_U] | None = None
-
-        def __next__(self) -> _U:
-            if self._iterator is None:
-                self._iterator = iter(self._dataset)
-            return next(self._iterator)
 
         def __iter__(self) -> Iterator[_U]:
-            return self
+            return iter(self._dataset)
 
     def __init__(self) -> None:
         self._cache: dict["WorkflowStepInfo", Any] = {}
@@ -196,9 +190,7 @@ class MemoryWorkflowCache(WorkflowCache):
         value = self._cache[step_info]
         if isinstance(value, self._IteratorWrapper):
             return cast(_T, iter(value))
-        if isinstance(value, (BufferedAsyncIteratorState, BufferedSyncIteratorState)):
-            return cast(_T, value.iterator())
-        return cast(_T, value)
+        return cast(_T, restore_stream(value))
 
     def __setitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]", value: _T) -> None:
         if isinstance(value, Iterator):
@@ -261,7 +253,7 @@ class FilesystemWorkflowCache(WorkflowCache):
             directory = self.get_step_cache_dir(step_info)
             if not directory.is_dir():
                 raise KeyError(step_info)
-            return cast(_T, step_info.format.read(directory))
+            return cast(_T, restore_stream(step_info.format.read(directory)))
 
     def __setitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]", value: _T) -> None:
         target = self.get_step_cache_dir(step_info)

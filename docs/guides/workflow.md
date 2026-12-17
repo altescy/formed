@@ -116,6 +116,10 @@ New entries live under `cache/v2/<fingerprint>/`. Earlier entries could contain 
 streams, so the first run recomputes them. The old files and links from historical
 executions remain on disk.
 
+Each consumer gets a separate iterator. The sequential executor can stream uncached
+results lazily. When several consumers share a stream, memory use grows with the
+distance between their read positions. The async executor buffers the full stream.
+
 ### Step Runtime Context
 
 Steps can access runtime context and utilities during execution:

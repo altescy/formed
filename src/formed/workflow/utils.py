@@ -230,3 +230,10 @@ class BufferedSyncIteratorState(Generic[_T]):
 
     def iterator(self) -> Iterator[_T]:
         return iter(self._items)
+
+
+def restore_stream(result: Any) -> Any:
+    """Open a new cursor for each consumer of a buffered step result."""
+    if isinstance(result, (BufferedAsyncIteratorState, BufferedSyncIteratorState)):
+        return result.iterator()
+    return result

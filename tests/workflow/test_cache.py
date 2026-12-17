@@ -10,17 +10,30 @@ from formed.workflow import (
     DefaultWorkflowExecutor,
     FilesystemWorkflowCache,
     MemoryWorkflowCache,
+    WorkflowCallback,
     WorkflowExecutor,
     WorkflowGraph,
     step,
+    use_step_context,
 )
+from formed.workflow.cache import EmptyWorkflowCache
 from formed.workflow.step import WorkflowStepArgFlag
 
 
 @step("cache_test::stream", format="pickle")
 def stream() -> Iterator[int]:
+    ctx = use_step_context()
+    assert ctx is not None and ctx.info.name == "source"
     yield 10
     yield 20
+
+
+@step("cache_test::sum")
+def collect(values: Iterator[int]) -> int:
+    total = sum(values)
+    ctx = use_step_context()
+    assert ctx is not None and ctx.info.name in ("a", "b")
+    return total
 
 
 def test_only_publish_completed_artifacts(tmp_path: Path) -> None:
@@ -46,6 +59,40 @@ def test_only_publish_completed_artifacts(tmp_path: Path) -> None:
     assert list(cache[source]) == [30]
     del cache[source]
     assert source not in cache
+
+
+@pytest.mark.parametrize("executor", [DefaultWorkflowExecutor, AsyncWorkflowExecutor])
+@pytest.mark.parametrize("backend", ["empty", "memory", "filesystem"])
+def test_stream_fanout(tmp_path: Path, executor: type[WorkflowExecutor], backend: str) -> None:
+    outputs = {}
+
+    class Results(WorkflowCallback):
+        def on_step_end(self, step_context, execution_context):
+            if step_context.info.name != "source":
+                outputs[step_context.info.name] = step_context.result
+
+    cache = {
+        "empty": EmptyWorkflowCache(),
+        "memory": MemoryWorkflowCache(),
+        "filesystem": FilesystemWorkflowCache(tmp_path),
+    }[backend]
+    consumer = {"type": "cache_test::sum", "values": {"type": "ref", "ref": "source"}}
+    graph = WorkflowGraph.from_config(
+        {
+            "steps": {
+                "source": {"type": "cache_test::stream"},
+                "a": consumer,
+                "b": consumer,
+            }
+        }
+    )
+    executor()(graph, cache=cache, callback=Results())
+    assert outputs == {"a": 30, "b": 30}
+    assert use_step_context() is None
+    if not isinstance(cache, EmptyWorkflowCache):
+        first, second = cache[graph["source"]], cache[graph["source"]]
+        assert next(first) == next(second) == 10
+        assert list(first) == list(second) == [20]
 
 
 @pytest.mark.parametrize("executor", [DefaultWorkflowExecutor, AsyncWorkflowExecutor])
