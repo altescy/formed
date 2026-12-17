@@ -55,6 +55,7 @@ class TrainState:
         self.lr_scheduler = lr_scheduler
         self.step = step
         self.grad_scaler = grad_scaler
+        self.pending_batches = 0
 
     def state_dict(self) -> dict[str, Any]:
         """Get state dictionary for serialization.
@@ -68,6 +69,13 @@ class TrainState:
             "optimizer_state": self.optimizer.state_dict(),
             "step": self.step,
         }
+        if self.pending_batches:
+            state["pending_batches"] = self.pending_batches
+            state["gradients"] = {
+                name: param.grad.detach().clone()
+                for name, param in self.model.named_parameters()
+                if param.grad is not None
+            }
         if self.lr_scheduler is not None:
             state["lr_scheduler_state"] = self.lr_scheduler.state_dict()
         if self.grad_scaler is not None:
@@ -84,6 +92,11 @@ class TrainState:
         self.model.load_state_dict(state_dict["model_state"])
         self.optimizer.load_state_dict(state_dict["optimizer_state"])
         self.step = state_dict["step"]
+        self.pending_batches = state_dict.get("pending_batches", 0)
+        gradients = state_dict["gradients"] if self.pending_batches else {}
+        for name, param in self.model.named_parameters():
+            grad = gradients.get(name)
+            param.grad = None if grad is None else grad.to(param).clone()
         if "lr_scheduler_state" in state_dict and self.lr_scheduler is not None:
             self.lr_scheduler.load_state_dict(state_dict["lr_scheduler_state"])
         if "grad_scaler_state" in state_dict and self.grad_scaler is not None:

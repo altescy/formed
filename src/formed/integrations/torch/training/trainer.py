@@ -353,13 +353,15 @@ class TorchTrainer(
                         batch_count = len(train_dataloader)
                         if epoch == 1:
                             progress.update(task, total=batch_count * self._max_epochs)
-                        for batch in train_dataloader:
+                        for index, batch in enumerate(train_dataloader, start=1):
                             new_batch(epoch)
 
                             model.train()
 
                             batch = move_to_device(batch, self._distributor.device)
                             output = self._engine.train_step(batch, state, self)
+                            if index == batch_count:
+                                self._engine.flush_gradients(state)
 
                             update_metrics(evaluators, batch, output)
 

@@ -323,8 +323,7 @@ val_loader = DataLoader(
 
 # Create engine
 engine = DefaultTorchTrainingEngine(
-    optimizer=optim.Adam,
-    optimizer_params={"lr": 1e-3},
+    optimizer=lambda params: optim.Adam(params, lr=1e-3),
 )
 
 # Create trainer
@@ -356,21 +355,17 @@ state = trainer.train(model, train_instances, val_instances)
 
 ### TrainState
 
-`TrainState` encapsulates the training state, including model, optimizer, and counters:
+`TrainState.step` counts micro-batches. With `gradient_accumulation_steps=N`, the
+default engine updates the optimizer and scheduler every N micro-batches. At the end
+of each epoch, it averages a shorter final group by its actual batch count and applies
+that update before evaluation.
 
-```python
-@dataclasses.dataclass
-class TrainState:
-    model: BaseTorchModel           # The model being trained
-    optimizer: IOptimizer           # Optimizer instance
-    lr_scheduler: ILRScheduler | None  # Optional LR scheduler
-    step: int = 0                   # Global step counter
-    epoch: int = 0                  # Current epoch
-    best_metric: float | None = None   # Best validation metric
-    metadata: dict[str, Any] = field(default_factory=dict)  # Custom metadata
-```
-
-The state is updated in-place during training and can be accessed in callbacks.
+`state.state_dict()` includes the model, optimizer, step, optional scheduler and
+gradient scaler, plus any pending gradients and their batch count. Save it with
+`torch.save` and restore it with `state.load_state_dict(...)`. Use the same model,
+optimizer and scaling configuration when resuming. Older checkpoints without
+pending gradients start a fresh accumulation window. The caller still owns the
+data position and RNG state.
 
 ## Callbacks
 
