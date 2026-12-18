@@ -10,6 +10,7 @@ from typing_extensions import Self
 
 from formed.integrations.flax import (
     BaseFlaxModel,
+    EarlyStoppingCallback,
     EvaluationCallback,
     FlaxTrainer,
     determine_ndim,
@@ -151,14 +152,16 @@ class TestTrainingWithRegressor:
         with use_rngs(42):
             model = TestTrainingWithRegressor.FlaxRegressor(feature_dim=10)
 
+            early_stop = EarlyStoppingCallback()
             trainer = FlaxTrainer(
                 train_dataloader=train_dataloader,
                 val_dataloader=val_dataloader,
                 max_epochs=5,
-                callbacks=[EvaluationCallback(RegressionEvaluator())],
+                callbacks=[EvaluationCallback(RegressionEvaluator()), early_stop],
             )
 
-            trainer.train(model, train_instances, val_instances)
+            state = trainer.train(model, train_instances, val_instances)
+            assert int(state.step) == early_stop._best_step
 
 
 @dataclasses.dataclass

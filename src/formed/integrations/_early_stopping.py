@@ -1,0 +1,39 @@
+"""Metric selection shared by the Flax and Torch training callbacks."""
+
+from collections.abc import Mapping
+from enum import IntEnum
+
+
+class EarlyStoppingDecision(IntEnum):
+    CONTINUE = 0
+    SAVE = 1
+    STOP = 2
+
+
+class EarlyStoppingMonitor:
+    def __init__(self, metric: str, patience: int) -> None:
+        self.name = metric.lstrip("-+")
+        self._minimize = metric.startswith("-")
+        self._patience = patience
+        self.reset()
+
+    def reset(self) -> None:
+        self.best = float("inf") if self._minimize else -float("inf")
+        self._counter = 0
+
+    def update(self, metrics: Mapping[str, float], prefix: str) -> EarlyStoppingDecision:
+        if not self.name.startswith(prefix):
+            return EarlyStoppingDecision.CONTINUE
+        value = metrics.get(self.name.removeprefix(prefix))
+        if value is None:
+            return EarlyStoppingDecision.CONTINUE
+        improved = value < self.best if self._minimize else value > self.best
+        if improved:
+            self.best = value
+            self._counter = 0
+            return EarlyStoppingDecision.SAVE
+
+        self._counter += 1
+        if self._counter >= self._patience:
+            return EarlyStoppingDecision.STOP
+        return EarlyStoppingDecision.CONTINUE

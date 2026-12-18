@@ -135,9 +135,8 @@ class PickleFormat(Format[_T], Generic[_T]):
     """
 
     class _IteratorWrapper(Generic[_S]):
-        def __init__(self, path: Path) -> None:
-            self._file: IO[Any] | None = path.open("rb")
-            assert cloudpickle.load(self._file)  # Check if it is an iterator
+        def __init__(self, file: IO[Any]) -> None:
+            self._file: IO[Any] | None = file
 
         def __iter__(self) -> Iterator[_S]:
             return self
@@ -168,11 +167,19 @@ class PickleFormat(Format[_T], Generic[_T]):
 
     def read(self, directory: Path) -> _T:
         artifact_path = self._get_artifact_path(directory)
-        with open(artifact_path, "rb") as f:
+        f = artifact_path.open("rb")
+        try:
             is_iterator = cloudpickle.load(f)
-            if is_iterator:
-                return cast(_T, self._IteratorWrapper(artifact_path))
-            return cast(_T, cloudpickle.load(f))
+            if is_iterator is True:
+                # Transfer ownership at the first item, after the header.
+                return cast(_T, self._IteratorWrapper(f))
+            if is_iterator is not False:
+                raise ValueError("Invalid pickle artifact header")
+            with f:
+                return cast(_T, cloudpickle.load(f))
+        except BaseException:
+            f.close()
+            raise
 
 
 @Format.register("json")

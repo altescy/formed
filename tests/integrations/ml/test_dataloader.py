@@ -308,6 +308,17 @@ class TestDataLoader:
         assert result_batches == [["A", "B"], ["C", "D"], ["E"]]
 
 
+@pytest.mark.parametrize("buffer_size", [0, 4])
+def test_loader_samples_once_per_epoch(buffer_size: int) -> None:
+    data = list(range(8))
+    expected = BasicBatchSampler(batch_size=2, shuffle=True, seed=0)
+    loader = DataLoader(BasicBatchSampler(batch_size=2, shuffle=True, seed=0), simple_collator, buffer_size)
+    for _ in range(2):
+        with closing(loader(data)) as batches:
+            assert len(batches) == 4
+            assert list(batches) == [simple_collator(indices) for indices in expected(data)]
+
+
 if __name__ == "__main__":
     # For debugging: force spawn method for multiprocessing
     multiprocessing.set_start_method("spawn", force=True)

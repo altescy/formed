@@ -211,8 +211,11 @@ class TorchTrainer(
         logger = use_step_logger(__name__)
 
         # Set device context for ensure_torch_tensor
-        with use_device(self._distributor.device):
-            return self._train_impl(model, train_dataset, val_dataset, state, logger)
+        try:
+            with use_device(self._distributor.device):
+                return self._train_impl(model, train_dataset, val_dataset, state, logger)
+        finally:
+            self._distributor.cleanup()
 
     def _train_impl(
         self,
@@ -235,15 +238,6 @@ class TorchTrainer(
 
         for callback in self._callbacks:
             callback.on_training_start(self, model, state)
-
-        def get_total_training_steps() -> int:
-            dataloader = self._train_dataloader(train_dataset)
-            return len(dataloader) * self._max_epochs
-
-        def get_total_eval_steps() -> int:
-            assert val_dataset is not None and self._val_dataloader is not None
-            dataloader = self._val_dataloader(val_dataset)
-            return len(dataloader)
 
         def new_epoch(epoch: int) -> None:
             assert state is not None
@@ -312,11 +306,11 @@ class TorchTrainer(
 
             model.eval()
 
-            task = progress.add_task("Evaluation", total=get_total_eval_steps())
             with (
                 torch.inference_mode(),
                 closing(self._val_dataloader(val_dataset)) as val_dataloader,
             ):
+                task = progress.add_task("Evaluation", total=len(val_dataloader))
                 for batch in val_dataloader:
                     batch = move_to_device(batch, self._distributor.device)
                     output = self._engine.eval_step(batch, state, self)
@@ -353,19 +347,24 @@ class TorchTrainer(
                 TimeRemainingColumn(),
                 console=STDERR_CONSOLE,
             ) as progress:
-                task = progress.add_task("Training", total=get_total_training_steps())
+                task = progress.add_task("Training", total=None)
                 for epoch in range(1, self._max_epochs + 1):
                     assert state is not None
                     new_epoch(epoch)
 
                     with closing(self._train_dataloader(train_dataset)) as train_dataloader:
-                        for batch in train_dataloader:
+                        batch_count = len(train_dataloader)
+                        if epoch == 1:
+                            progress.update(task, total=batch_count * self._max_epochs)
+                        for index, batch in enumerate(train_dataloader, start=1):
                             new_batch(epoch)
 
                             model.train()
 
                             batch = move_to_device(batch, self._distributor.device)
                             output = self._engine.train_step(batch, state, self)
+                            if index == batch_count:
+                                self._engine.flush_gradients(state)
 
                             update_metrics(evaluators, batch, output)
 
@@ -399,8 +398,5 @@ class TorchTrainer(
 
         for callback in self._callbacks:
             state = callback.on_training_end(self, model, state)
-
-        # Cleanup distributor resources (e.g., DDP process group)
-        self._distributor.cleanup()
 
         return state

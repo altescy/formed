@@ -198,15 +198,6 @@ class FlaxTrainer(
         for callback in self._callbacks:
             callback.on_training_start(self, model, state)
 
-        def get_total_training_steps() -> int:
-            dataloader = self._train_dataloader(train_dataset)
-            return len(dataloader) * self._max_epochs
-
-        def get_total_eval_steps() -> int:
-            assert val_dataset is not None and self._val_dataloader is not None
-            dataloader = self._val_dataloader(val_dataset)
-            return len(dataloader)
-
         def new_epoch(epoch: int) -> None:
             assert state is not None
             logger.info(f"Starting epoch {epoch}/{self._max_epochs}")
@@ -270,8 +261,8 @@ class FlaxTrainer(
 
             evaluators = new_evaluators()
 
-            task = progress.add_task("Evaluation", total=get_total_eval_steps())
             with closing(self._val_dataloader(val_dataset)) as val_dataloader:
+                task = progress.add_task("Evaluation", total=len(val_dataloader))
                 for batch in val_dataloader:
                     output = eval_step(batch, state, self)
                     update_metrics(evaluators, batch, output)
@@ -307,12 +298,14 @@ class FlaxTrainer(
                 TimeRemainingColumn(),
                 console=STDERR_CONSOLE,
             ) as progress:
-                task = progress.add_task("Training", total=get_total_training_steps())
+                task = progress.add_task("Training", total=None)
                 for epoch in range(1, self._max_epochs + 1):
                     assert state is not None
                     new_epoch(epoch)
 
                     with closing(self._train_dataloader(train_dataset)) as train_dataloader:
+                        if epoch == 1:
+                            progress.update(task, total=len(train_dataloader) * self._max_epochs)
                         for batch in train_dataloader:
                             new_batch(epoch)
 

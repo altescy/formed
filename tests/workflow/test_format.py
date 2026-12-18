@@ -495,3 +495,18 @@ class TestAutoFormat:
 
         auto_cls = Format.by_name("auto")
         assert auto_cls == AutoFormat
+
+
+def test_optimized_pickle_reader(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    PickleFormat().write(iter([10, 20]), tmp_path)
+    script = """
+from pathlib import Path
+import sys
+from formed.workflow.format import PickleFormat
+print(list(PickleFormat().read(Path(sys.argv[1]))))
+"""
+    result = subprocess.check_output([sys.executable, "-O", "-c", script, str(tmp_path)], text=True)
+    assert result.strip() == "[10, 20]"

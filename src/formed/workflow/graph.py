@@ -147,23 +147,20 @@ class WorkflowGraph(FromJsonnet):
         """
         if step_name not in self._step_info:
             raise ValueError(f"Step {step_name} not found in the graph")
-        step_info = self._step_info[step_name]
+        required: set[str] = set()
+        pending = [step_name]
+        while pending:
+            name = pending.pop()
+            if name not in required:
+                required.add(name)
+                pending.extend(dep.name for _, dep in self._step_info[name].dependencies)
 
-        # Type narrowing: ensure all steps are live
-        if not isinstance(step_info.step, Lazy):
-            raise TypeError(
-                f"Cannot create subgraph from archived step '{step_name}'. "
-                f"Subgraph extraction only works with live workflows."
-            )
-
-        subgraph_steps: dict[str, Lazy[WorkflowStep]] = {step_name: step_info.step}
-        for _, dependant_step_info in step_info.dependencies:
-            if not isinstance(dependant_step_info.step, Lazy):
-                raise TypeError(f"Cannot create subgraph: dependency '{dependant_step_info.name}' is archived.")
-            for sub_step_info in self.get_subgraph(dependant_step_info.name):
-                if not isinstance(sub_step_info.step, Lazy):
-                    raise TypeError(f"Cannot create subgraph: nested dependency '{sub_step_info.name}' is archived.")
-                subgraph_steps[sub_step_info.name] = sub_step_info.step
+        subgraph_steps: dict[str, Lazy[WorkflowStep]] = {}
+        for name, info in self._step_info.items():
+            if name in required:
+                if not isinstance(info.step, Lazy):
+                    raise TypeError(f"Cannot create subgraph from archived step '{name}'.")
+                subgraph_steps[name] = info.step
         subgraph = WorkflowGraph(subgraph_steps)
         if hasattr(self, "__json_config__"):
             config = copy.deepcopy(self.__json_config__)
@@ -229,31 +226,13 @@ class WorkflowGraph(FromJsonnet):
 
     @classmethod
     def from_archive(cls, archive: WorkflowGraphArchive) -> "WorkflowGraph":
-        """Reconstruct graph from archive.
-
-        Handles all dependency resolution internally using a two-pass approach.
-        Organizers don't need to know about the complexity.
-        """
-        # First pass: Create all step infos without dependencies
-        # This builds a fingerprint -> WorkflowStepInfo map
+        """Resolve dependencies in the archived topological execution order."""
         fingerprint_to_info: dict[str, WorkflowStepInfo] = {}
-
-        for step_name in archive.execution_order:
-            step_archive = archive.steps[step_name]
-            # Create WorkflowStepInfo with archive but no dependencies yet
-            step_info = WorkflowStepInfo(
-                name=step_archive.name,
-                step=step_archive,
-                dependencies=frozenset(),
-                fieldref=step_archive.fieldref,
-            )
-            fingerprint_to_info[step_archive.fingerprint] = step_info
-
-        # Second pass: Resolve dependencies using from_archive
         step_name_to_info: dict[str, WorkflowStepInfo] = {}
         for step_name in archive.execution_order:
             step_archive = archive.steps[step_name]
             step_info = WorkflowStepInfo.from_archive(step_archive, fingerprint_to_info)
+            fingerprint_to_info[step_archive.fingerprint] = step_info
             step_name_to_info[step_name] = step_info
 
         # Create graph directly by setting _step_info

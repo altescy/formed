@@ -271,7 +271,7 @@ def main():
         logging_strategy="epoch",
         callbacks=[
             wt.EvaluationCallback(evaluator),
-            wt.EarlyStoppingCallback(patience=5, metric="-mean_absolute_error"),
+            wt.EarlyStoppingCallback(patience=5, metric="-val/mean_absolute_error"),
         ],
     )
 

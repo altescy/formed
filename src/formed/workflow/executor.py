@@ -37,9 +37,11 @@ import contextvars
 import dataclasses
 import datetime
 import inspect
+from collections import Counter
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from enum import Enum
 from importlib.metadata import version
+from itertools import tee
 from logging import getLogger
 from types import TracebackType
 from typing import Any, NewType, Optional, TypeVar, Union, cast
@@ -70,6 +72,7 @@ from .utils import (
     as_jsonvalue,
     buffer_async_iterator,
     from_jsonvalue,
+    restore_stream,
 )
 
 logger = getLogger(__name__)
@@ -195,6 +198,22 @@ class WorkflowExecutor(Registrable):
         pass
 
 
+def _iterate_in_step(iterator: Iterator[T], context: WorkflowStepContext) -> Iterator[T]:
+    """Run the producer in its own step context, outside the consumer's yield."""
+    try:
+        while True:
+            with _set_step_context(context):
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    return
+            yield item
+    finally:
+        with _set_step_context(context):
+            if close := getattr(iterator, "close", None):
+                close()
+
+
 @WorkflowExecutor.register("default")
 class DefaultWorkflowExecutor(WorkflowExecutor):
     """Sequential executor with transparent support for async steps.
@@ -239,6 +258,8 @@ class DefaultWorkflowExecutor(WorkflowExecutor):
         execution_context = dataclasses.replace(execution_context, state=execution_state)
 
         temporary_cache: dict[WorkflowStepInfo, Any] = {}
+        consumers = Counter(dep.name for node in execution_info.graph for _, dep in node.dependencies)
+        streams: dict[str, list[Iterator[Any]]] = {}
 
         def _resolve_awaitable(result: Any, step_name: str) -> Any:
             if not inspect.isawaitable(result):
@@ -270,11 +291,6 @@ class DefaultWorkflowExecutor(WorkflowExecutor):
                 "Use AsyncWorkflowExecutor in async contexts."
             )
 
-        def _restore_stream(result: Any) -> Any:
-            if isinstance(result, (BufferedAsyncIteratorState, BufferedSyncIteratorState)):
-                return result.iterator()
-            return result
-
         def _run_step(step_info: WorkflowStepInfo[WorkflowStep[T]]) -> T:
             assert cache is not None
             assert callback is not None
@@ -289,12 +305,14 @@ class DefaultWorkflowExecutor(WorkflowExecutor):
 
             result: T
 
-            if step_info in cache:
+            if step_info.should_be_cached and step_info in cache:
                 logger.info(f"Cached value found for step {step_info.name}")
-                result = cast(T, _restore_stream(cache[step_info]))
+                result = cast(T, restore_stream(cache[step_info]))
+            elif streams.get(step_info.name):
+                result = cast(T, streams[step_info.name].pop())
             elif step_info in temporary_cache:
                 logger.info(f"Temporary cached value found for step {step_info.name}")
-                result = cast(T, _restore_stream(temporary_cache[step_info]))
+                result = cast(T, restore_stream(temporary_cache[step_info]))
             else:
                 try:
                     callback.on_step_start(step_context, execution_context)
@@ -325,16 +343,28 @@ class DefaultWorkflowExecutor(WorkflowExecutor):
                         result = cast(T, _resolve_awaitable(step(step_context), step_info.name))
                         result = cast(T, _materialize_async_iterator_sync(result, step_info.name))
 
-                    if step_info.should_be_cached:
+                    if isinstance(result, Iterator):
+                        result = cast(T, _iterate_in_step(result, step_context))
+
+                    if step_info.should_be_cached and not isinstance(cache, EmptyWorkflowCache):
                         cache[step_info] = result
                         if isinstance(result, Iterator) or isinstance(result, BufferedAsyncIteratorState):
                             # NOTE: iterator should be restored since it is consumed by the cache
-                            result = cast(T, _restore_stream(cache[step_info]))
+                            result = cast(T, restore_stream(cache[step_info]))
                     elif not step_info.name.endswith("!"):
                         # NOTE: You can force to run the step without caching by adding "!" at the end of the name
-                        if not isinstance(result, Iterator):
+                        if isinstance(result, Iterator):
+                            # Only buffer the distance between consumers, never
+                            # eagerly exhaust a potentially unbounded stream.
+                            count = consumers[step_info.name]
+                            if count:
+                                copies = list(tee(result, count + 1))
+                                result = cast(T, copies.pop())
+                                streams[step_info.name] = copies
+                        else:
                             temporary_cache[step_info] = result
-                except KeyboardInterrupt:
+                            result = cast(T, restore_stream(result))
+                except (asyncio.CancelledError, KeyboardInterrupt):
                     step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.CANCELED)
                     step_context = dataclasses.replace(step_context, state=step_state)
                     raise
@@ -367,7 +397,7 @@ class DefaultWorkflowExecutor(WorkflowExecutor):
 
             ctx.run(execute)
 
-        except KeyboardInterrupt:
+        except (asyncio.CancelledError, KeyboardInterrupt):
             execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.CANCELED)
             execution_context = dataclasses.replace(execution_context, state=execution_state)
             raise
@@ -455,24 +485,19 @@ class AsyncWorkflowExecutor(WorkflowExecutor):
         temporary_cache: dict[str, Any] = {}
         running_tasks: dict[str, asyncio.Task[Any]] = {}
 
-        def _restore_stream(result: Any) -> Any:
-            if isinstance(result, (BufferedAsyncIteratorState, BufferedSyncIteratorState)):
-                return result.iterator()
-            return result
-
         async def _run_step_raw(step_info: WorkflowStepInfo[WorkflowStep[Any]]) -> Any:
             assert cache is not None
 
             fp = step_info.fingerprint
-            if step_info in cache:
+            if step_info.should_be_cached and step_info in cache:
                 logger.info(f"Cached value found for step {step_info.name}")
-                return _restore_stream(cache[step_info])
+                return restore_stream(cache[step_info])
             if fp in temporary_cache:
                 logger.info(f"Temporary cached value found for step {step_info.name}")
-                return _restore_stream(temporary_cache[fp])
+                return restore_stream(temporary_cache[fp])
 
             if fp in running_tasks:
-                return _restore_stream(await running_tasks[fp])
+                return restore_stream(await running_tasks[fp])
 
             async def _execute_step(
                 dependencies: Mapping[Union[int, str, Sequence[Union[int, str]]], Any],
@@ -520,15 +545,11 @@ class AsyncWorkflowExecutor(WorkflowExecutor):
                         async with semaphore:
                             result = await _call_step()
 
-                    if step_info.should_be_cached:
+                    if step_info.should_be_cached and not isinstance(cache, EmptyWorkflowCache):
                         cache[step_info] = result
                     elif not step_info.name.endswith("!"):
                         temporary_cache[fp] = result
-                except asyncio.CancelledError:
-                    step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.CANCELED)
-                    step_context = dataclasses.replace(step_context, state=step_state)
-                    raise
-                except KeyboardInterrupt:
+                except (asyncio.CancelledError, KeyboardInterrupt):
                     step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.CANCELED)
                     step_context = dataclasses.replace(step_context, state=step_state)
                     raise
@@ -559,7 +580,7 @@ class AsyncWorkflowExecutor(WorkflowExecutor):
             task = asyncio.create_task(_resolve_and_execute())
             running_tasks[fp] = task
             try:
-                return _restore_stream(await task)
+                return restore_stream(await task)
             finally:
                 current = running_tasks.get(fp)
                 if current is task and task.done():
@@ -574,18 +595,15 @@ class AsyncWorkflowExecutor(WorkflowExecutor):
         token = _EXECUTION_CONTEXT.set(execution_context)
         tasks = [asyncio.create_task(_run_step(step_info)) for step_info in execution_info.graph]
         try:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-            first_exception: Optional[BaseException] = None
-            for result in results:
-                if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
-                    first_exception = result
-                    break
-
-            if first_exception is not None:
-                execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.FAILURE)
-                execution_context = dataclasses.replace(execution_context, state=execution_state)
-                raise first_exception
+            # A real failure takes precedence over cancellation of another
+            # step. A cancelled child alone must not complete the workflow.
+            for task in tasks:
+                if not task.cancelled() and (error := task.exception()) is not None:
+                    raise error
+            if any(task.cancelled() for task in tasks):
+                raise asyncio.CancelledError()
         except (asyncio.CancelledError, KeyboardInterrupt):
             execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.CANCELED)
             execution_context = dataclasses.replace(execution_context, state=execution_state)
@@ -600,7 +618,9 @@ class AsyncWorkflowExecutor(WorkflowExecutor):
         finally:
             execution_state = dataclasses.replace(execution_state, finished_at=datetime.datetime.now())
             execution_context = dataclasses.replace(execution_context, state=execution_state)
-            callback.on_execution_end(execution_context)
-            _EXECUTION_CONTEXT.reset(token)
+            try:
+                callback.on_execution_end(execution_context)
+            finally:
+                _EXECUTION_CONTEXT.reset(token)
 
         return dataclasses.replace(execution_context, state=execution_state)

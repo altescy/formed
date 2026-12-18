@@ -36,6 +36,7 @@ from formed.workflow import (
     WorkflowStepStatus,
     use_step_context,
 )
+from formed.workflow.utils import restore_stream
 
 from . import utils as mlflow_utils
 from .constants import DEFAULT_MLFLOW_DIRECTORY, DEFAULT_MLFLOW_EXPERIMENT_NAME
@@ -118,7 +119,7 @@ class MlflowWorkflowCache(WorkflowCache):
                 except Exception:
                     shutil.rmtree(step_cache_dir, ignore_errors=True)
                     raise
-            return cast(T, step_info.format.read(step_cache_dir))
+            return cast(T, restore_stream(step_info.format.read(step_cache_dir)))
 
     def __setitem__(self, step_info: WorkflowStepInfo[WorkflowStep[T]], value: T) -> None:
         run = mlflow_utils.fetch_mlflow_run(

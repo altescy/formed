@@ -32,15 +32,15 @@ Examples:
     ...     val_dataloader=val_loader,
     ...     callbacks=[
     ...         EvaluationCallback(my_evaluator),
-    ...         EarlyStoppingCallback(patience=5, metric="-loss"),
+    ...         EarlyStoppingCallback(patience=5, metric="-train/loss"),
     ...         MlflowCallback()
     ...     ]
     ... )
 
 """
 
+import tempfile
 from collections.abc import Mapping
-from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, cast
 
@@ -48,6 +48,7 @@ import orbax.checkpoint
 from colt import Registrable
 from typing_extensions import Self
 
+from formed.integrations._early_stopping import EarlyStoppingDecision, EarlyStoppingMonitor
 from formed.workflow import use_step_logger, use_step_workdir
 
 from ..model import BaseFlaxModel
@@ -222,46 +223,51 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
 
     Args:
         patience: Number of evaluations without improvement before stopping.
-        metric: Metric to monitor. Prefix with "-" to maximize (e.g., "-loss"),
-            or "+" to minimize (e.g., "+error"). Default is "-loss".
+        metric: Metric to monitor. Prefix with "-" to minimize (e.g., "-val/loss"),
+            or "+" to maximize (e.g., "+val/accuracy"). Default is "-train/loss".
 
     Examples:
         >>> # Stop if validation loss doesn't improve for 5 evaluations
         >>> callback = EarlyStoppingCallback(patience=5, metric="-val/loss")
         >>>
         >>> # Stop if accuracy doesn't improve for 3 evaluations
-        >>> callback = EarlyStoppingCallback(patience=3, metric="+accuracy")
+        >>> callback = EarlyStoppingCallback(patience=3, metric="+val/accuracy")
 
     Note:
-        The best model is saved to the step working directory and
-        automatically restored when training ends early or completes.
+        The best state is kept in a temporary directory for the duration
+        of this training run and restored at the end.
 
     """
 
     def __init__(
         self,
         patience: int = 5,
-        metric: str = "-loss",
+        metric: str = "-train/loss",
     ) -> None:
-        self._patience = patience
-        self._metric = metric.lstrip("-+")
-        self._direction = -1 if metric.startswith("-") else 1
-        self._best_metric = -float("inf")
+        self._monitor = EarlyStoppingMonitor(metric, patience)
         self._best_step: int | None = None
-        self._counter = 0
+        self._directory: tempfile.TemporaryDirectory[str] | None = None
+        self._checkpointer: orbax.checkpoint.CheckpointManager | None = None
 
-    @cached_property
-    def _checkpointer(self) -> orbax.checkpoint.CheckpointManager:
-        workdir = use_step_workdir()
+    def _close_checkpoint(self) -> None:
+        if self._checkpointer is not None:
+            self._checkpointer.close()
+            self._checkpointer = None
+        if self._directory is not None:
+            self._directory.cleanup()
+            self._directory = None
+
+    def _create_checkpointer(self) -> orbax.checkpoint.CheckpointManager:
+        try:
+            workdir = use_step_workdir()
+        except RuntimeError:
+            workdir = None
+        self._directory = tempfile.TemporaryDirectory(prefix="best-", dir=workdir)
         return orbax.checkpoint.CheckpointManager(
-            workdir / "best_checkpoint",
+            Path(self._directory.name).resolve(),
             orbax.checkpoint.PyTreeCheckpointer(),
             options=orbax.checkpoint.CheckpointManagerOptions(max_to_keep=1, create=True),
         )
-
-    def _get_best_checkpoint_path(self) -> Path:
-        workdir = use_step_workdir()
-        return workdir / "best_checkpoint"
 
     def on_training_start(
         self,
@@ -269,8 +275,10 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> None:
-        self._best_metric = -float("inf")
-        self._counter = 0
+        if self._directory is not None:
+            self._close_checkpoint()
+        self._monitor.reset()
+        self._best_step = None
 
     def on_eval_end(
         self,
@@ -281,23 +289,15 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
         prefix: str = "",
     ) -> None:
         logger = use_step_logger(__name__)
-        if prefix:
-            metrics = {f"{prefix}{key}": value for key, value in metrics.items()}
-        try:
-            metric = self._direction * metrics[self._metric]
-        except KeyError:
-            return
-
-        if metric > self._best_metric:
-            self._best_metric = metric
-            self._best_step = int(state.step)
-            self._counter = 0
+        decision = self._monitor.update(metrics, prefix)
+        if decision == EarlyStoppingDecision.SAVE:
+            if self._checkpointer is None:
+                self._checkpointer = self._create_checkpointer()
             self._checkpointer.save(int(state.step), state)
-            logger.info(f"New best model saved with {self._metric}={self._best_metric:.4f}")
-        else:
-            self._counter += 1
-            if self._counter >= self._patience:
-                raise StopEarly()
+            self._best_step = int(state.step)
+            logger.info("New best %s=%s", self._monitor.name, self._monitor.best)
+        elif decision == EarlyStoppingDecision.STOP:
+            raise StopEarly()
 
     def on_training_end(
         self,
@@ -306,9 +306,17 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
         state: TrainState,
     ) -> TrainState:
         logger = use_step_logger(__name__)
-        if self._best_step is not None:
+        if self._best_step is not None and self._checkpointer is not None:
             logger.info("Restoring best state from early stopping checkpoint.")
-            state = cast(TrainState, self._checkpointer.restore(self._best_step, items=state))
+            try:
+                self._checkpointer.wait_until_finished()
+                state = cast(TrainState, self._checkpointer.restore(self._best_step, items=state))
+            finally:
+                self._close_checkpoint()
+        else:
+            logger.warning(
+                "No checkpoint saved for %s. Check the metric name and evaluation interval.", self._monitor.name
+            )
         return state
 
 

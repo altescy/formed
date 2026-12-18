@@ -114,6 +114,9 @@ class TorchTrainingEngine(abc.ABC, Registrable, Generic[ModelInputT, ModelOutput
         """
         raise NotImplementedError
 
+    def flush_gradients(self, state: TrainState) -> None:
+        """Apply any unfinished accumulation before end-of-epoch evaluations."""
+
     @abc.abstractmethod
     def eval_step(
         self,
@@ -212,6 +215,8 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
         self._optimizer_factory = optimizer or get_default_optimizer_factory()
         self._lr_scheduler_factory = lr_scheduler or get_default_lr_scheduler_factory()
         self._loss = partial(xgetattr, name=loss) if isinstance(loss, str) else loss
+        if gradient_accumulation_steps < 1:
+            raise ValueError("gradient_accumulation_steps must be positive")
         self._gradient_accumulation_steps = gradient_accumulation_steps
         self._max_grad_norm = max_grad_norm
         self._params = params
@@ -284,7 +289,7 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
         state.model.train()
 
         # Zero gradients at the start of accumulation cycle
-        if state.step % self._gradient_accumulation_steps == 0:
+        if state.pending_batches == 0:
             state.optimizer.zero_grad()
 
         with ExitStack() as stack:
@@ -310,43 +315,51 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
                 "Please ensure your training data includes labels."
             )
 
-        # Scale loss for gradient accumulation
-        loss = loss / self._gradient_accumulation_steps
-
         # Backward pass with or without gradient scaling
         if state.grad_scaler is not None:
             state.grad_scaler.scale(loss).backward()
         else:
             loss.backward()
 
-        # Update optimizer and scheduler when accumulation is complete
-        if (state.step + 1) % self._gradient_accumulation_steps == 0:
-            # Clip gradients if max_grad_norm is specified
-            if self._max_grad_norm is not None:
-                if state.grad_scaler is not None:
-                    if isinstance(state.optimizer, torch.optim.Optimizer):
-                        # Unscale gradients before clipping when using grad_scaler
-                        state.grad_scaler.unscale_(state.optimizer)
-                    else:
-                        warnings.warn(
-                            "Cannot unscale gradients for gradient clipping because "
-                            "the optimizer is not a torch.optim.Optimizer instance."
-                        )
-                torch.nn.utils.clip_grad_norm_(state.model.parameters(), self._max_grad_norm)
-
-            if state.grad_scaler is not None:
-                # GradScaler.step expects torch.optim.Optimizer
-                state.grad_scaler.step(cast(torch.optim.Optimizer, state.optimizer))
-                state.grad_scaler.update()
-            else:
-                state.optimizer.step()
-            if state.lr_scheduler is not None:
-                state.lr_scheduler.step()
-
-        # Increment step counter (counts micro-batches)
         state.step += 1
-
+        state.pending_batches += 1
+        if state.pending_batches >= self._gradient_accumulation_steps:
+            self.flush_gradients(state)
         return output
+
+    def flush_gradients(self, state: TrainState) -> None:
+        if not state.pending_batches:
+            return
+        # Checkpoint the sum, then average by the actual number of batches,
+        # including a shorter window at the end of an epoch.
+        if state.pending_batches > 1:
+            for param in state.model.parameters():
+                if param.grad is not None:
+                    param.grad.div_(state.pending_batches)
+
+        # Clip gradients if max_grad_norm is specified
+        if self._max_grad_norm is not None:
+            if state.grad_scaler is not None:
+                if isinstance(state.optimizer, torch.optim.Optimizer):
+                    # Unscale gradients before clipping when using grad_scaler
+                    state.grad_scaler.unscale_(state.optimizer)
+                else:
+                    warnings.warn(
+                        "Cannot unscale gradients for gradient clipping because "
+                        "the optimizer is not a torch.optim.Optimizer instance."
+                    )
+            torch.nn.utils.clip_grad_norm_(state.model.parameters(), self._max_grad_norm)
+
+        if state.grad_scaler is not None:
+            # GradScaler.step expects torch.optim.Optimizer
+            state.grad_scaler.step(cast(torch.optim.Optimizer, state.optimizer))
+            state.grad_scaler.update()
+        else:
+            state.optimizer.step()
+        if state.lr_scheduler is not None:
+            state.lr_scheduler.step()
+
+        state.pending_batches = 0
 
     def eval_step(
         self,

@@ -176,18 +176,24 @@ class BatchIterator(Generic[_InputT, _BatchT]):
         data: Sequence[_InputT],
         sampler: BaseBatchSampler,
         collator: Callable[[Sequence[_InputT]], _BatchT],
+        *,
+        materialize_indices: bool = False,
     ) -> None:
         self._data = data
         self._collator = collator
-        self._sampler = sampler
-        self._iterator: Iterator[Sequence[int]] | None = None
+        batches = sampler(data)
+        self._size = len(batches)
+        # Spawned workers cannot pickle a generator. Send only the sampled
+        # indices to the worker and keep the RNG advance in the parent.
+        self._iterator = iter(list(batches)) if materialize_indices else iter(batches)
+
+    def __len__(self) -> int:
+        return self._size
 
     def __iter__(self) -> Iterator[_BatchT]:
         return self
 
     def __next__(self) -> _BatchT:
-        if self._iterator is None:
-            self._iterator = iter(self._sampler(self._data))
         batch_indices = next(self._iterator)
         return self._collator([self._data[i] for i in batch_indices])
 
@@ -257,7 +263,7 @@ class DataLoader(Generic[_InputT, _BatchT]):
         """
         if not isinstance(data, Sequence):
             data = Dataset.from_iterable(data)
-        iterator = BatchIterator(data, self._sampler, self._collator)
+        batches = BatchIterator(data, self._sampler, self._collator, materialize_indices=self._buffer_size > 0)
         if self._buffer_size > 0:
-            iterator = BufferedIterator[_BatchT](iterator, buffer_size=self._buffer_size)
-        return SizedIterator(iterator, len(self._sampler(data)))
+            return SizedIterator(BufferedIterator(batches, buffer_size=self._buffer_size), len(batches))
+        return SizedIterator(batches, len(batches))

@@ -338,6 +338,17 @@ class TestGreedySequenceSampler:
 
 
 class TestBeamSearchSequenceSampler:
+    @pytest.mark.parametrize("policy", [EnoughFinishedHypothesesTerminationPolicy(), ScoreBoundTerminationPolicy()])
+    def test_masked_beam_slots_do_not_end_search(self, policy) -> None:
+        sampler = BeamSearchSequenceSampler(
+            ScheduledLogitsAdapter(), max_steps=3, beam_size=2, termination_policy=policy
+        )
+        logits = torch.tensor([[[0.0, -torch.inf]] * 3, [[-torch.inf, -torch.inf]] * 3])
+        out = sampler(ScheduledLogitsModel(), logits)
+        assert out.lengths.tolist() == [[3], [0]]
+        assert out.sequence_scores[0].item() == 0.0
+        assert out.termination_reasons[1].item() == SequenceTerminationReason.CONSTRAINT_DEAD_END
+
     @pytest.mark.parametrize(
         "hypothesis_scorer",
         [CumulativeLogProbabilityScorer(), LengthPenaltySequenceHypothesisScorer(alpha=0.6)],

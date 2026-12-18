@@ -98,10 +98,8 @@ def your_awesome_step(
 - **`version`**: Manual version string for the step
   - When specified, AST-based change detection is disabled
   - Increment this when you want to force cache invalidation
-- **`deterministic`**: Flag indicating whether the step is deterministic
-  - Set to `False` to prevent caching (e.g., for steps with random behavior or side effects)
-- **`cacheable`**: Explicitly enable/disable caching (default: `True`)
-  - Use `False` for steps that should always re-execute
+- **`deterministic`** defaults to `True`. Use `False` when the same configuration can produce different values across runs. By default, steps that depend on this result also run again, including indirect consumers.
+- **`cacheable`** defaults to `None`, which applies the determinism rule. Set it to `False` to skip persistence for just this step. Set it to `True` to explicitly reuse a snapshot, even with changing inputs. Within a run, consumers can still share an uncached result.
 - **`format`**: Specify the serialization format for results
   - Can be a string (e.g., `"json"`, `"pickle"`) or a `Format` class instance
 
@@ -110,6 +108,27 @@ def your_awesome_step(
 - **`WorkflowStepArgFlag.IGNORE`**: Exclude specific arguments from the step's fingerprint
   - Changes to these arguments won't trigger re-execution
   - Useful for runtime configuration that doesn't affect results (e.g., device selection, logging verbosity)
+
+### Reusing results
+
+The filesystem cache publishes a result only after the format finishes writing it.
+New entries live under `cache/v2/<fingerprint>/`. Earlier entries could contain incomplete
+streams, so the first run recomputes them. The old files and links from historical
+executions remain on disk.
+
+Each consumer gets a separate iterator. The sequential executor can stream uncached
+results lazily. When several consumers share a stream, memory use grows with the
+distance between their read positions. The async executor buffers the full stream.
+A cancelled async step cancels the execution unless another step failed, in which
+case the failure takes precedence.
+
+### Inspecting execution records
+
+Use a single directory name for each filesystem execution ID and step name.
+`FilesystemWorkflowOrganizer.get_execution_json(execution_id)` returns the raw JSON
+record, including metadata and the archived graph, or `None` if it is missing.
+Use this method to inspect records without constructing Python objects. Reserve
+`get()` and artifact loading for trusted records, as they can restore pickled values.
 
 ### Step Runtime Context
 

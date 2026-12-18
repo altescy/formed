@@ -49,3 +49,25 @@ def test_get_subgraph_without_json_config_remains_supported() -> None:
     subgraph = graph.get_subgraph("target")
 
     assert [step_info.name for step_info in subgraph] == ["target"]
+
+
+def test_shared_subgraph_builds_once_and_roundtrips() -> None:
+    from unittest.mock import patch
+
+    @step("shared_sum")
+    def add(x: int, y: int) -> int:
+        return x + y
+
+    nodes: dict[str, Any] = {"n0": {"type": "shared_sum", "x": 1, "y": 2}}
+    for i in range(1, 9):
+        ref = {"type": "ref", "ref": f"n{i - 1}"}
+        nodes[f"n{i}"] = {"type": "shared_sum", "x": ref, "y": ref.copy()}
+    graph = WorkflowGraph.from_config({"steps": nodes})
+    with patch.object(WorkflowGraph, "_build_step_info", wraps=WorkflowGraph._build_step_info) as builds:
+        subgraph = graph.get_subgraph("n8")
+    assert builds.call_count == 1
+    loaded = WorkflowGraph.from_archive(subgraph.to_archive())
+    current = loaded["n8"]
+    for i in reversed(range(8)):
+        assert {dep.name for _, dep in current.dependencies} == {f"n{i}"}
+        current = next(iter(current.dependencies))[1]

@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11, <4.0"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -884,6 +884,7 @@ dependencies = [
     { name = "colt" },
     { name = "filelock" },
     { name = "minato" },
+    { name = "numpy" },
     { name = "pyyaml" },
     { name = "rich" },
     { name = "rjsonnet" },
@@ -895,7 +896,6 @@ all = [
     { name = "datasets" },
     { name = "flax" },
     { name = "mlflow" },
-    { name = "numpy" },
     { name = "protobuf" },
     { name = "pyarrow" },
     { name = "scipy" },
@@ -908,7 +908,6 @@ flax = [
 ]
 mlflow = [
     { name = "mlflow" },
-    { name = "numpy" },
     { name = "plotly" },
     { name = "pyarrow" },
     { name = "scipy" },
@@ -961,8 +960,7 @@ requires-dist = [
     { name = "mlflow", marker = "python_full_version >= '3.14' and extra == 'mlflow'", specifier = ">=3.6.0" },
     { name = "mlflow", marker = "extra == 'all'", specifier = ">=2.0" },
     { name = "mlflow", marker = "extra == 'mlflow'", specifier = ">=2.0" },
-    { name = "numpy", marker = "extra == 'all'", specifier = ">=1.26.4" },
-    { name = "numpy", marker = "extra == 'mlflow'", specifier = ">=1.26.4" },
+    { name = "numpy", specifier = ">=1.26.4" },
     { name = "plotly", marker = "extra == 'mlflow'", specifier = ">=6.3.0" },
     { name = "protobuf", marker = "extra == 'all'", specifier = ">=5.0" },
     { name = "protobuf", marker = "extra == 'transformers'", specifier = ">=5.0" },
