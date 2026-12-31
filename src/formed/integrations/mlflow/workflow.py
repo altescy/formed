@@ -4,7 +4,7 @@ import json
 import os
 import shutil
 import tempfile
-import uuid
+import zipfile
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from logging import getLogger
@@ -170,15 +170,12 @@ class MlflowWorkflowCache(WorkflowCache):
 
 
 class MlflowRunCache(WorkflowCache):
-    """Store independent cache entries in one MLflow run.
-
-    Publish a revision only after all files have been uploaded. A failed
-    upload leaves the last successful revision readable.
-    """
+    """Publish one value per key in the session run, with one spare slot for updates."""
 
     def __init__(self, run_id: str, mlflow_client: MlflowClient | None = None) -> None:
         self._client = mlflow_client or MlflowClient()
         self._run_id = run_id
+        self._local = mlflow_utils.get_mlflow_local_artifact_storage_path(self._client.get_run(run_id))
 
     @staticmethod
     def _tag(key: ICacheKey[Any]) -> str:
@@ -186,32 +183,64 @@ class MlflowRunCache(WorkflowCache):
             raise ValueError("Invalid cache fingerprint")
         return f"formed.workflow.cache.{key.fingerprint}"
 
-    def _revision(self, key: ICacheKey[Any]) -> str | None:
-        return self._client.get_run(self._run_id).data.tags.get(self._tag(key))
+    def _slot(self, key: ICacheKey[Any]) -> str | None:
+        slot = self._client.get_run(self._run_id).data.tags.get(self._tag(key))
+        return slot if slot in ("0", "1") else None
 
     def __contains__(self, key: ICacheKey[Any], /) -> bool:
-        return self._revision(key) is not None
+        return self._slot(key) is not None
 
     def __getitem__(self, key: ICacheKey[T], /) -> T:
-        revision = self._revision(key)
-        if not revision or not revision.isalnum():
+        slot = self._slot(key)
+        if slot is None:
             raise KeyError(key)
-        location = f"cache/{key.fingerprint}/{revision}"
-        path = self._client.download_artifacts(self._run_id, location)
-        return cast(T, restore_stream(key.format.read(Path(path))))
+        location = f"cache/{key.fingerprint}/{slot}"
+        if self._local is not None:
+            return cast(T, restore_stream(key.format.read(self._local / location)))
+
+        # Some formats return lazy values backed by the extracted files.
+        directory = DEFAULT_MLFLOW_DIRECTORY / self._run_id / location
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(directory.with_suffix(".lock")), tempfile.TemporaryDirectory(dir=directory.parent) as tmp:
+            path = self._client.download_artifacts(self._run_id, f"{location}.zip", tmp)
+            staged = Path(tmp) / "data"
+            staged.mkdir()
+            with zipfile.ZipFile(path) as archive:
+                archive.extractall(staged)
+            if directory.exists():
+                shutil.rmtree(directory)
+            staged.rename(directory)
+            return cast(T, restore_stream(key.format.read(directory)))
 
     def __setitem__(self, key: ICacheKey[T], value: T, /) -> None:
         tag = self._tag(key)
-        revision = uuid.uuid4().hex
+        location = f"cache/{key.fingerprint}"
         with tempfile.TemporaryDirectory() as tmp:
-            key.format.write(value, Path(tmp))
-            self._client.log_artifacts(self._run_id, tmp, f"cache/{key.fingerprint}/{revision}")
-        self._client.set_tag(self._run_id, tag, revision)
+            staged = Path(tmp) / "data"
+            staged.mkdir()
+            key.format.write(value, staged)
+            current = self._slot(key)
+            slot = "1" if current == "0" else "0"
+            if self._local is not None:
+                target = self._local / location / slot
+                if target.exists():
+                    shutil.rmtree(target)
+                self._client.log_artifacts(self._run_id, str(staged), f"{location}/{slot}")
+            else:
+                # A remote directory upload merges old files with new ones.
+                # Replace a single object even when the format changes filenames.
+                archive = shutil.make_archive(str(Path(tmp) / slot), "zip", staged)
+                self._client.log_artifact(self._run_id, archive, location)
+            self._client.set_tag(self._run_id, tag, slot)
+            if self._local is not None and current is not None:
+                shutil.rmtree(self._local / location / current, ignore_errors=True)
 
     def __delitem__(self, key: ICacheKey[Any], /) -> None:
         if key not in self:
             raise KeyError(key)
         self._client.delete_tag(self._run_id, self._tag(key))
+        if self._local is not None:
+            shutil.rmtree(self._local / "cache" / key.fingerprint, ignore_errors=True)
 
 
 def _find_session_run(

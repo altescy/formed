@@ -184,8 +184,10 @@ the previous minimum. A flat stretch is normal, especially if an early
 trial performed well. Neither improvement nor pruning is guaranteed.
 Repeat the resume command to try another eight combinations.
 
-Open the session run's Artifacts tab and find `cache/<fingerprint>/<revision>/`. The tag
-`formed.workflow.cache.<fingerprint>` gives the latest revision. Open
+After the command finishes, check the session run's
+`formed.workflow.cache.<fingerprint>` tag for the current slot. In the
+Artifacts tab, open `cache/<fingerprint>/<slot>/` for this example's local
+store. With a remote store, extract `cache/<fingerprint>/<slot>.zip`. Open
 `summary.json` to see the CLI summary and copy `best_trial.execution_id`
 to locate the best child run. Download `optuna.db` for the full trial
 history. The separate `mlflow.db` tracks all runs in this experiment.
@@ -221,9 +223,12 @@ You can resume with a different Optuna version if it supports the saved
 SQLite schema and search settings. If Optuna rejects the schema, the command
 stops and preserves the checkpoint. The sampler and pruner are rebuilt
 from the search definition and use the trial history in SQLite.
-Use `--checkpoint-interval N` for longer searches to reduce full database
-uploads. The default saves every trial. With a longer interval, interruption
-can leave completed MLflow runs outside the last saved checkpoint.
+
+By default, each command saves the study once at the end. MLflow shows
+metrics after every trial. For longer runs, add `--checkpoint-interval 4`
+to save every four trials as well. Each save replaces the session's
+checkpoint. If interrupted, resume picks up at the last save, so completed
+MLflow runs since that save will be missing from the restored study.
 
 The sampler has no fixed seed, so independent searches can follow different
 paths even with the same training data.

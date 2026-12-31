@@ -239,6 +239,53 @@ def test_session_parent_and_resume(tmp_path: Path, filesystem: bool) -> None:
         mlflow.set_tracking_uri(previous)
 
 
+@pytest.mark.parametrize("remote", [False, True])
+def test_session_cache_replaces_whole_entry(tmp_path, monkeypatch, remote):
+    from formed.integrations.mlflow import MlflowRunCache, workflow
+    from formed.workflow import JsonFormat, MappingFormat
+
+    class Key:
+        fingerprint = "mapping"
+        format = MappingFormat(JsonFormat[int]())
+
+    # Exercise the remote upload/download path against a real file artifact store.
+    if remote:
+        monkeypatch.setattr(workflow.mlflow_utils, "get_mlflow_local_artifact_storage_path", lambda run: None)
+        monkeypatch.setattr(workflow, "DEFAULT_MLFLOW_DIRECTORY", tmp_path / "downloads")
+    client = mlflow.MlflowClient(tracking_uri=(tmp_path / "mlruns").as_uri())
+    # SQLite tracking also uses plain absolute paths for local artifacts.
+    experiment = client.create_experiment("updates", artifact_location=str(tmp_path / "artifacts"))
+    run_id = client.create_run(experiment).info.run_id
+    cache = MlflowRunCache(run_id, client)
+    key = Key()
+    for index in range(5):
+        value = {str(index): index}
+        cache[key] = value
+        assert cache[key] == value
+
+    paths = {item.path for item in client.list_artifacts(run_id, "cache/mapping")}
+    assert paths == ({"cache/mapping/0.zip", "cache/mapping/1.zip"} if remote else {"cache/mapping/0"})
+
+    method = "log_artifact" if remote else "log_artifacts"
+    upload = getattr(client, method)
+
+    def fail(*args, **kwargs):
+        upload(*args, **kwargs)
+        raise OSError("upload failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, method, fail)
+        with pytest.raises(OSError, match="upload failed"):
+            cache[key] = {"stale": 5}
+    assert cache[key] == {"4": 4}
+    cache[key] = {}
+    assert MlflowRunCache(run_id, client)[key] == {}
+    del cache[key]
+    assert key not in cache
+    if not remote:
+        assert not client.list_artifacts(run_id, "cache/mapping")
+
+
 def test_session_cache_and_publish_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from formed.workflow import JsonFormat
 

@@ -299,8 +299,10 @@ def test_mlflow_search_and_resume(tmp_path: Path, config: OptimizationInfo) -> N
             assert experiment
             runs = client.search_runs([experiment.experiment_id])
             (parent,) = [r for r in runs if r.info.run_name == "search"]
-            revision = parent.data.tags[f"formed.workflow.cache.{config.fingerprint}"]
-            path = f"cache/{config.fingerprint}/{revision}"
+            slot = parent.data.tags[f"formed.workflow.cache.{config.fingerprint}"]
+            root = f"cache/{config.fingerprint}"
+            path = f"{root}/{slot}"
+            assert [item.path for item in client.list_artifacts(parent.info.run_id, root)] == [path]
             assert {item.path for item in client.list_artifacts(parent.info.run_id, path)} == {
                 f"{path}/optuna.db",
                 f"{path}/summary.json",
@@ -346,7 +348,7 @@ def test_interrupt_keeps_previous_checkpoint(tmp_path: Path, config: Optimizatio
     org = w.FilesystemWorkflowOrganizer(tmp_path / "formed", callbacks=Interrupt())
     executor = w.DefaultWorkflowExecutor()
     with pytest.raises(KeyboardInterrupt):
-        optimize_workflow(org, executor, config, n_trials=4, session_id=session_id)
+        optimize_workflow(org, executor, config, n_trials=4, session_id=session_id, checkpoint_interval=2)
     interrupted = org.get(session_id)
     assert interrupted and interrupted.state.status == w.WorkflowSessionStatus.CANCELED
     snapshot = interrupted.cache[config]
@@ -356,6 +358,22 @@ def test_interrupt_keeps_previous_checkpoint(tmp_path: Path, config: Optimizatio
     after = optimize_workflow(org, executor, config, n_trials=1, session_id=session_id, resume=True)
     assert len(after.trials) == 3
     assert after.trials[:2] == before.trials
+
+
+def test_interrupted_resume_keeps_last_published_study(config):
+    class Interrupt(w.WorkflowCallback):
+        def on_report(self, report):
+            if report.execution is None and isinstance(report.value, w.Metrics) and report.value.step == 2:
+                raise KeyboardInterrupt()
+
+    org = w.MemoryWorkflowOrganizer(callbacks=Interrupt())
+    executor = w.DefaultWorkflowExecutor()
+    session_id = w.WorkflowSessionID("interrupted")
+    initial = optimize_workflow(org, executor, config, session_id=session_id, n_trials=1)
+    with pytest.raises(KeyboardInterrupt):
+        optimize_workflow(org, executor, config, session_id=session_id, resume=True, n_trials=3)
+    session = org.get(session_id)
+    assert session and session.cache[config].restore().trials == initial.trials
 
 
 def test_stable_key_and_workflow_changes(config: OptimizationInfo) -> None:
@@ -413,7 +431,11 @@ def test_colt_sampler_and_pruner(config):
     assert study.best_value == 10
 
 
-def test_checkpoint_interval_preserves_final_state_and_reports(config):
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [({}, [None, None, None]), ({"checkpoint_interval": 1}, [1, 2, 3]), ({"checkpoint_interval": 2}, [None, 2, 2])],
+)
+def test_checkpoint_interval_preserves_final_state_and_reports(config, options, expected):
     session_id = w.WorkflowSessionID("batch")
     snapshots = []
 
@@ -426,12 +448,30 @@ def test_checkpoint_interval_preserves_final_state_and_reports(config):
 
     org = w.MemoryWorkflowOrganizer(callbacks=Inspect())
     executor = w.DefaultWorkflowExecutor()
-    optimize_workflow(org, executor, config, session_id=session_id, n_trials=3, checkpoint_interval=2)
-    assert snapshots == [None, 2, 2]
+    optimize_workflow(org, executor, config, session_id=session_id, n_trials=3, **options)
+    assert snapshots == expected
     session = org.get(session_id)
     assert session and session.cache[config].summary["n_trials"] == 3
     study = optimize_workflow(org, executor, config, session_id=session_id, resume=True, n_trials=1)
     assert len(study.trials) == 4
+
+
+@pytest.mark.parametrize(("options", "writes"), [({}, [4]), ({"checkpoint_interval": 2}, [2, 4])])
+def test_checkpoint_write_count(tmp_path, config, monkeypatch, options, writes):
+    published = []
+    cache = w.FilesystemWorkflowCache
+    write = cache.__setitem__
+
+    def record(self, key, value):
+        if key == config:
+            published.append(value.summary["n_trials"])
+        write(self, key, value)
+
+    monkeypatch.setattr(cache, "__setitem__", record)
+    optimize_workflow(
+        w.FilesystemWorkflowOrganizer(tmp_path), w.DefaultWorkflowExecutor(), config, n_trials=4, **options
+    )
+    assert published == writes
 
 
 def test_checkpoint_interval_on_failure(config):

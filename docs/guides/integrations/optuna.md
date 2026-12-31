@@ -187,15 +187,21 @@ An execution error or a missing or non-finite objective stops the search.
 
 ## Inspect a checkpoint
 
-By default the optimizer saves two files together in the session cache
-after each completed, pruned or failed trial.
+Optuna updates a private SQLite database during the search. By default,
+formed saves the study to the session cache once at the end of each
+invocation. A failed objective also saves the failed trial before the error
+propagates. Metrics are reported after each trial, including pruned trials.
 
-For large studies, use `--checkpoint-interval 10` on the CLI or
-`checkpoint_interval=10` in Python to save every ten trials. This reduces
-full database copies and MLflow uploads. Metrics still arrive after each
-trial. A normal return or a failed trial saves any remaining changes. An
-interruption can lose trials since the last save. Each invocation starts its
-own interval, so you can change it on resume.
+For long searches, use `--checkpoint-interval 10` on the CLI or
+`checkpoint_interval=10` in Python to save every ten trials as well.
+Each save copies the full database. A 25-trial search with this interval
+saves after trials 10, 20 and 25. Use `1` to save after every trial.
+The interval starts over on resume and can change between invocations.
+
+An interruption such as Ctrl+C leaves the last published checkpoint intact.
+Trials since that save can still appear in MLflow, but resume only uses the
+saved study. If the first invocation stops before its first save, resume
+starts a new study. Each checkpoint contains two files.
 
 | File | Contents |
 | --- | --- |
@@ -296,9 +302,10 @@ With MLflow, compare the following parameters in the run table.
 
 The parent run also records trial counts, objective and current best value.
 Enable `log_execution_metrics` to record final scores on child execution runs.
-The MLflow organizer uploads both files to the parent run under
-`cache/<fingerprint>/<revision>/`. The tag
-`formed.workflow.cache.<fingerprint>` points to the latest successful upload.
-Each revision includes the full database, so storage use grows with the
-search. Use a filesystem organizer with an MLflow callback to keep checkpoints
+The MLflow organizer publishes the checkpoint in the parent run. Read the
+`formed.workflow.cache.<fingerprint>` tag to find the current slot. For a
+local file store, open `cache/<fingerprint>/<slot>/`. For a remote store,
+download and extract `cache/<fingerprint>/<slot>.zip`. The two slots are
+reused on successive saves. Only the tagged slot is a valid checkpoint.
+Use a filesystem organizer with an MLflow callback to keep checkpoints
 local while tracking the same run hierarchy.

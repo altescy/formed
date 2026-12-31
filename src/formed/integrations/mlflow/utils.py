@@ -8,6 +8,7 @@ from os import PathLike
 from pathlib import Path
 from typing import Optional, Union
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import mlflow
 import mlflow.artifacts
@@ -174,18 +175,23 @@ def build_filter_string(
 def is_mlflow_using_local_artifact_storage(
     mlflow_run: Union[str, MlflowRun],
 ) -> bool:
-    mlflow_run_id = mlflow_run.info.run_id if isinstance(mlflow_run, MlflowRun) else mlflow_run
-    mlflow_artifact_uri = urlparse(artifact_utils.get_artifact_uri(run_id=mlflow_run_id))  # type: ignore[no-untyped-call]
-    return bool(mlflow_artifact_uri.scheme == "file")
+    return get_mlflow_local_artifact_storage_path(mlflow_run) is not None
 
 
 def get_mlflow_local_artifact_storage_path(
     mlflow_run: Union[str, MlflowRun],
 ) -> Optional[Path]:
-    mlflow_run_id = mlflow_run.info.run_id if isinstance(mlflow_run, MlflowRun) else mlflow_run
-    mlflow_artifact_uri = urlparse(artifact_utils.get_artifact_uri(run_id=mlflow_run_id))  # type: ignore[no-untyped-call]
-    if mlflow_artifact_uri.scheme == "file":
-        return Path(mlflow_artifact_uri.path)
+    if isinstance(mlflow_run, MlflowRun):
+        uri = mlflow_run.info.artifact_uri
+    else:
+        uri = artifact_utils.get_artifact_uri(run_id=mlflow_run)  # type: ignore[no-untyped-call]
+    if not isinstance(uri, str) or not uri:
+        return None
+    if Path(uri).is_absolute():
+        return Path(uri)
+    parsed = urlparse(uri)
+    if parsed.scheme == "file":
+        return Path(url2pathname(parsed.path))
     return None
 
 

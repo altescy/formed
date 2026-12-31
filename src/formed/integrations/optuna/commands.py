@@ -29,7 +29,9 @@ class OptunaOptimizeCommand(OptunaCommand):
             "--resume", action="store_true", help="continue a trusted session given by --session-id"
         )
         self.parser.add_argument("--n-trials", type=int, help="maximum number of additional trials")
-        self.parser.add_argument("--checkpoint-interval", type=int, default=1, help="save every N trials (default: 1)")
+        self.parser.add_argument(
+            "--checkpoint-interval", type=int, help="also save every N trials (default: save at the end)"
+        )
         self.parser.add_argument("--timeout", type=float, help="time budget for this invocation in seconds")
 
     def run(self, args: argparse.Namespace) -> None:

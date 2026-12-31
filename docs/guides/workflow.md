@@ -288,8 +288,15 @@ The filesystem organizer stores new entries under
 `sessions/<id>/cache/<instance_id>/`. A resumed session keeps its instance ID.
 After removal, reusing a session name creates a distinct instance. Old cache
 handles cannot read or overwrite the new instance's checkpoints.
-The MLflow organizer stores them in the parent run. Adding an MLflow callback
-to a filesystem organizer keeps the cache on the filesystem.
+
+The MLflow organizer stores session entries in the parent run. Updating a
+key replaces its value. There is no revision history. A run tag selects the
+current slot only after the upload succeeds. A local file store removes the
+previous directory after publication. A remote store alternates between
+two ZIP files per key so that replacing an entry also removes obsolete files
+from the published value. Deleting a key removes the tag and can leave
+artifacts in the run. Adding an MLflow callback to a filesystem organizer
+keeps the cache on the filesystem.
 
 ### Extending an organizer
 

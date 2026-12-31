@@ -274,7 +274,7 @@ def _validate_options(
     resume: bool,
     n_trials: int | None,
     timeout: float | None,
-    checkpoint_interval: int,
+    checkpoint_interval: int | None,
 ) -> None:
     if resume and not session_id:
         raise ValueError("--resume requires --session-id")
@@ -284,7 +284,7 @@ def _validate_options(
         raise ValueError("--n-trials must be positive")
     if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
         raise ValueError("--timeout must be positive and finite")
-    if checkpoint_interval < 1:
+    if checkpoint_interval is not None and checkpoint_interval < 1:
         raise ValueError("--checkpoint-interval must be positive")
 
 
@@ -298,13 +298,13 @@ def optimize_workflow(
     resume: bool = False,
     n_trials: int | None = None,
     timeout: float | None = None,
-    checkpoint_interval: int = 1,
+    checkpoint_interval: int | None = None,
 ) -> optuna.Study:
     """Run additional trials in one session and return the live in-memory study.
 
     Each trial inherits execution metadata and adds its own optuna tag and annotation.
-    Save every checkpoint_interval trials and on normal completion or a failed
-    trial. An interruption leaves the last successful checkpoint intact.
+    Save on normal completion or a failed trial. Set checkpoint_interval to
+    also save every N trials. Interruptions leave the last published state intact.
     A missing checkpoint starts a fresh study. Resume restores trial history
     and rebuilds the sampler and pruner from the search definition.
     Optuna checks the SQLite schema and raises on incompatibility.
@@ -390,21 +390,19 @@ def optimize_workflow(
         report = use_reporter()
         pending = 0
 
-        def save(summary: dict[str, Any]) -> None:
+        def save() -> None:
             nonlocal pending
             if not isinstance(session.cache, EmptyWorkflowCache):
-                session.cache[config] = OptimizationState(
-                    path.read_bytes(), json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
-                )
+                summary = json.dumps(_summary(study, counts), indent=2, ensure_ascii=False)
+                session.cache[config] = OptimizationState(path.read_bytes(), summary + "\n")
             pending = 0
 
         def on_trial_end(study: optuna.Study, trial: FrozenTrial) -> None:
             nonlocal pending
             counts[trial.state] += 1
             pending += 1
-            summary = _summary(study, counts)
-            if pending >= checkpoint_interval or trial.state == TrialState.FAIL:
-                save(summary)
+            if trial.state == TrialState.FAIL or (checkpoint_interval is not None and pending >= checkpoint_interval):
+                save()
             metrics: dict[str, float] = {
                 "completed_trials": counts[TrialState.COMPLETE],
                 "pruned_trials": counts[TrialState.PRUNED],
@@ -412,9 +410,11 @@ def optimize_workflow(
             }
             if trial.state == TrialState.COMPLETE and trial.value is not None:
                 metrics["objective"] = trial.value
-            if best := summary["best_trial"]:
-                metrics["best_value"] = best["value"]
-                metrics["best_trial"] = best["number"]
+            if counts[TrialState.COMPLETE]:
+                best = study.best_trial
+                assert best.value is not None
+                metrics["best_value"] = best.value
+                metrics["best_trial"] = best.number
             report(Metrics(metrics, step=trial.number))
 
         try:
@@ -431,5 +431,5 @@ def optimize_workflow(
                 cleanup.callback(record_failure)
                 raise
         if pending:
-            save(_summary(study, counts))
+            save()
         return _detach(study, storage)
