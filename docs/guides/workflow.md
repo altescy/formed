@@ -292,7 +292,9 @@ handles cannot read or overwrite the new instance's checkpoints.
 The MLflow organizer stores session entries in the parent run. Updating a
 key replaces its value. There is no revision history. A run tag selects the
 current slot only after the upload succeeds. A local file store removes the
-previous directory after publication. A remote store alternates between
+previous directory after publication. A per-key file lock protects reads
+through `session.cache` while a writer replaces or deletes the entry.
+A remote store alternates between
 two ZIP files per key so that replacing an entry also removes obsolete files
 from the published value. Deleting a key removes the tag and can leave
 artifacts in the run. Adding an MLflow callback to a filesystem organizer
@@ -392,7 +394,15 @@ reports and step results can use any Python type.
 
 `workflow.Metrics` takes a read-only snapshot of a mapping with string keys and real numeric
 values. The optional `step` attribute identifies an iteration and stays separate
-from the metric names.
+from the metric names. Pass an integer or `None`. Construction and JSON
+restoration both reject booleans and non-integer indices.
+
+When a resumed session starts reporting at or before the previous MLflow
+step, the MLflow callback shifts the session's indexed reports forward so
+the first new point follows the previous one. Spacing within the new series
+is preserved. Other callbacks still receive the original `Metrics.step`.
+This applies only to session reports. Each execution and step run has its
+own metric history.
 
 ```python
 from formed import workflow

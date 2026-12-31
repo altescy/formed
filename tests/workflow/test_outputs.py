@@ -34,6 +34,14 @@ def test_invalid_metrics(result: Any) -> None:
         Metrics(result)
 
 
+@pytest.mark.parametrize("step", [True, False, 1.5, "1"])
+def test_metrics_validate_step_on_construction_and_restore(step: Any) -> None:
+    with pytest.raises(TypeError, match="integer iteration"):
+        Metrics({}, step=step)
+    with pytest.raises(TypeError, match="integer iteration"):
+        Metrics.from_json({"values": {}, "step": step})
+
+
 @pytest.mark.parametrize("format", [AutoFormat(), JsonFormat(), PickleFormat()])
 def test_metrics_round_trip(format: workflow.Format, tmp_path: Path) -> None:
     metrics = Metrics({"accuracy": 0.75, "loss": 0.25}, step=2)

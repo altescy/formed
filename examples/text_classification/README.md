@@ -161,8 +161,9 @@ After resuming, `n_trials` should increase from 4 to 12. Compare
 `best_trial.value` across the two summaries. A lower value means that a
 later trial improved on the initial four. The first four execution IDs
 stay the same. [`textclf.check_optuna`](textclf/check_optuna.py) checks
-the trial history against MLflow and `summary.json`, then prints each
-trial's intermediate `val/loss` values.
+the saved trial history against MLflow execution IDs, then prints each
+trial's intermediate `val/loss` values. It skips extra runs from interrupted
+searches and reports how many were skipped.
 
 With a batch size of 32, each epoch takes 32 training steps. A complete
 trial reports at steps 32, 64, 96, 128 and 160. The median pruner waits
@@ -177,8 +178,8 @@ directory and open the URL it prints.
 uv run --no-sync mlflow ui --backend-store-uri "$MLFLOW_TRACKING_URI"
 ```
 
-In the `Default` experiment, plot `objective` and `best_value` against the
-trial number on the session run. Each completed trial contributes an
+In the `Default` experiment, plot `objective` and `best_value` against
+the MLflow step on the session run. Each completed trial contributes an
 `objective` point. The `best_value` curve drops only when a trial beats
 the previous minimum. A flat stretch is normal, especially if an early
 trial performed well. Neither improvement nor pruning is guaranteed.
@@ -229,6 +230,10 @@ metrics after every trial. For longer runs, add `--checkpoint-interval 4`
 to save every four trials as well. Each save replaces the session's
 checkpoint. If interrupted, resume picks up at the last save, so completed
 MLflow runs since that save will be missing from the restored study.
+After a rollback the MLflow plot continues from the previous point.
+Use `trial_number` for the study index and `annotations.optuna.resume_count`
+to distinguish child runs with a repeated trial number. Resume only needs
+`optuna.db` and regenerates `summary.json` on the next save.
 
 The sampler has no fixed seed, so independent searches can follow different
 paths even with the same training data.

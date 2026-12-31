@@ -286,6 +286,64 @@ def test_session_cache_replaces_whole_entry(tmp_path, monkeypatch, remote):
         assert not client.list_artifacts(run_id, "cache/mapping")
 
 
+@pytest.mark.parametrize("remove", [False, True])
+def test_local_session_cache_read_during_update(tmp_path, remove):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from formed.integrations.mlflow import MlflowRunCache
+    from formed.workflow import Format
+
+    reading, updating, finish = Event(), Event(), Event()
+
+    class Pair(Format[str]):
+        def write(self, artifact, directory):
+            (directory / "first").write_text(artifact)
+            (directory / "second").write_text(artifact)
+
+        def read(self, directory):
+            first = (directory / "first").read_text()
+            reading.set()
+            assert finish.wait(5)
+            assert first == (directory / "second").read_text()
+            return first
+
+    class Key:
+        fingerprint = "pair"
+        format = Pair()
+
+    client = mlflow.MlflowClient(tracking_uri=(tmp_path / "mlruns").as_uri())
+    run_id = client.create_run(client.create_experiment("concurrent")).info.run_id
+    reader = MlflowRunCache(run_id, client)
+    writer = MlflowRunCache(run_id, client)
+    key = Key()
+    writer[key] = "old"
+
+    def update():
+        updating.set()
+        if remove:
+            del writer[key]
+        else:
+            writer[key] = "new"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        read = pool.submit(reader.__getitem__, key)
+        try:
+            assert reading.wait(5)
+            write = pool.submit(update)
+            assert updating.wait(5)
+            with pytest.raises(TimeoutError):
+                write.result(timeout=0.2)
+        finally:
+            finish.set()
+        assert read.result() == "old"
+        write.result()
+    if remove:
+        assert key not in reader
+    else:
+        assert reader[key] == "new"
+
+
 def test_session_cache_and_publish_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from formed.workflow import JsonFormat
 

@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import json
+import math
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -106,7 +107,11 @@ def test_resume(tmp_path: Path, config: OptimizationInfo, sampler: str) -> None:
     assert best and best.state.status == w.WorkflowExecutionStatus.COMPLETED
     assert best.info.metadata.tags == ("optuna",)
     assert best.info.metadata.annotations == {
-        "optuna": {"trial": {"number": study.best_trial.number}, "params": study.best_params}
+        "optuna": {
+            "trial": {"number": study.best_trial.number},
+            "resume_count": int(study.best_trial.number >= len(start.trials)),
+            "params": study.best_params,
+        }
     }
     assert study.best_value == 10 - (study.best_params["x"] - 3) ** 2
     assert [r.step for r in recorder.reports] == list(range(5))
@@ -136,6 +141,27 @@ def test_resume_with_different_optuna_version(config: OptimizationInfo, monkeypa
     )
     assert len(resumed.trials) == 2
     assert resumed.trials[0] == first.trials[0]
+
+
+@pytest.mark.parametrize("sidecar", [None, "invalid", '{"n_trials": 999}'])
+def test_resume_uses_only_database(tmp_path, config, sidecar):
+    session_id = w.WorkflowSessionID("db")
+    org = w.FilesystemWorkflowOrganizer(tmp_path)
+    executor = w.DefaultWorkflowExecutor()
+    initial = optimize_workflow(org, executor, config, session_id=session_id, n_trials=1)
+    (summary,) = org.sessions_directory.rglob("summary.json")
+    if sidecar is None:
+        summary.unlink()
+    else:
+        summary.write_text(sidecar)
+    session = org.get(session_id)
+    assert session is not None
+    state = session.cache[config]
+    assert state.summary["n_trials"] == 1
+    resumed = optimize_workflow(org, executor, config, session_id=session_id, resume=True, n_trials=1)
+    assert resumed.trials[:1] == initial.trials
+    (summary,) = org.sessions_directory.rglob("summary.json")
+    assert json.loads(summary.read_text())["n_trials"] == 2
 
 
 def test_incompatible_schema_preserves_checkpoint(tmp_path: Path, config: OptimizationInfo) -> None:
@@ -170,7 +196,11 @@ def test_prune(config: OptimizationInfo, executor: w.WorkflowExecutor, tmp_path:
         assert t.intermediate_values == {0: t.params["x"]}
         ctx = org.get(w.WorkflowExecutionID(t.user_attrs["formed.execution_id"]))
         assert ctx and ctx.state.status == w.WorkflowExecutionStatus.CANCELED
-        assert ctx.info.metadata.annotations["optuna"] == {"trial": {"number": t.number}, "params": t.params}
+        assert ctx.info.metadata.annotations["optuna"] == {
+            "trial": {"number": t.number},
+            "resume_count": 0,
+            "params": t.params,
+        }
     assert rec.ended == [w.WorkflowStepStatus.CANCELED] * 2
     assert rec.reports[-1]["pruned_trials"] == 2
     assert "best_value" not in rec.reports[-1]
@@ -185,6 +215,7 @@ def test_prune(config: OptimizationInfo, executor: w.WorkflowExecutor, tmp_path:
     assert resumed.trials[:2] == snapshot.restore().trials
     assert resumed.trials[2].state == optuna.trial.TrialState.PRUNED
     assert s.cache[config].summary["pruned_trials"] == 3
+    assert math.isnan(rec.reports[-1]["best_value"]) and math.isnan(rec.reports[-1]["best_trial"])
     # A regular run on the same organizer must not retain the pruning hook.
     graph = w.WorkflowGraph.from_json({"steps": {"eval": {"type": "optuna_test::score", "x": 3.0}}})
     assert org.run(executor, graph).state.status == w.WorkflowExecutionStatus.COMPLETED
@@ -329,6 +360,50 @@ def test_mlflow_search_and_resume(tmp_path: Path, config: OptimizationInfo) -> N
             assert max(r.data.metrics["eval/score"] for r in children) == study.best_value
     finally:
         mlflow.set_tracking_uri(previous)
+
+
+def test_mlflow_resume_after_unsaved_trials(tmp_path, config, request):
+    mlflow = pytest.importorskip("mlflow")
+    from formed.integrations.mlflow import MlflowWorkflowOrganizer
+
+    class Interrupt(w.WorkflowCallback):
+        def on_report(self, report):
+            if report.execution is None and isinstance(report.value, w.Metrics) and report.value.step == 4:
+                raise KeyboardInterrupt()
+
+    previous = mlflow.get_tracking_uri()
+    request.addfinalizer(lambda: mlflow.set_tracking_uri(previous))
+    mlflow.set_tracking_uri((tmp_path / "mlruns").as_uri())
+    session_id = w.WorkflowSessionID("interrupted")
+    executor = w.DefaultWorkflowExecutor()
+    # With this seeded search, the interrupted trials include a better score
+    # than either trial in the restored study.
+    config = dataclasses.replace(config, search_space={"x": config.search_space["x"]})
+    org = MlflowWorkflowOrganizer("resume", callbacks=Interrupt())
+    optimize_workflow(org, executor, config, session_id=session_id, n_trials=1)
+    with pytest.raises(KeyboardInterrupt):
+        optimize_workflow(org, executor, config, session_id=session_id, resume=True, n_trials=5)
+    org = MlflowWorkflowOrganizer("resume")
+    study = optimize_workflow(org, executor, config, session_id=session_id, resume=True, n_trials=1)
+    assert len(study.trials) == 2
+    client = mlflow.MlflowClient()
+    experiment = client.get_experiment_by_name("resume")
+    runs = client.search_runs([experiment.experiment_id])
+    (parent,) = [r for r in runs if r.info.run_name == session_id]
+    assert parent.data.metrics["completed_trials"] == 2
+    assert max(m.value for m in client.get_metric_history(parent.info.run_id, "best_value")) > study.best_value
+    assert parent.data.metrics["best_value"] == study.best_value
+    assert parent.data.metrics["best_trial"] == study.best_trial.number
+    assert parent.data.metrics["trial_number"] == 1
+    repeated = [run for run in runs if run.data.params.get("annotations.optuna.trial.number") == "1"]
+    assert {run.data.params["annotations.optuna.resume_count"] for run in repeated} == {"1", "2"}
+    (current,) = [run for run in repeated if run.data.params["annotations.optuna.resume_count"] == "2"]
+    assert current.info.run_name == study.trials[1].user_attrs["formed.execution_id"]
+    trial_numbers = client.get_metric_history(parent.info.run_id, "trial_number")
+    assert sorted((m.step, m.value) for m in trial_numbers) == list(enumerate([0, 1, 2, 3, 4, 1]))
+    # The offset must survive another ordinary resume.
+    optimize_workflow(org, executor, config, session_id=session_id, resume=True, n_trials=1)
+    assert client.get_run(parent.info.run_id).data.metrics["completed_trials"] == 3
 
 
 @pytest.mark.parametrize("during_trial", [False, True])
@@ -501,6 +576,56 @@ def test_definition_snapshot_is_detached(config):
         optimize_workflow(w.MemoryWorkflowOrganizer(), w.DefaultWorkflowExecutor(), config, n_trials=1)
     Path(config.workflow).unlink()
     assert config.json()["sampler"] == {"type": "random", "seed": 10}
+
+
+@pytest.mark.parametrize("interval", [None, 2, 3])
+def test_report_failure_preserves_completed_trials(config, interval, monkeypatch):
+    class RejectLast(w.WorkflowCallback):
+        def on_report(self, report):
+            if report.execution is None and isinstance(report.value, w.Metrics) and report.value.step == 2:
+                raise OSError("report failed")
+
+    session_id = w.WorkflowSessionID("report")
+    org = w.MemoryWorkflowOrganizer(callbacks=RejectLast())
+    writes = []
+    write = w.MemoryWorkflowCache.__setitem__
+
+    def record(self, key, value):
+        if key == config:
+            writes.append(value.summary["n_trials"])
+        write(self, key, value)
+
+    monkeypatch.setattr(w.MemoryWorkflowCache, "__setitem__", record)
+    with pytest.raises(OSError, match="report failed"):
+        optimize_workflow(
+            org, w.DefaultWorkflowExecutor(), config, session_id=session_id, n_trials=3, checkpoint_interval=interval
+        )
+    assert writes == ([2, 3] if interval == 2 else [3])
+    session = org.get(session_id)
+    assert session is not None and session.state.status == w.WorkflowSessionStatus.FAILURE
+    saved = session.cache[config].restore()
+    assert len(saved.trials) == 3
+    assert all(t.state == optuna.trial.TrialState.COMPLETE for t in saved.trials)
+
+
+def test_report_and_checkpoint_failure_preserves_primary_error(config, monkeypatch):
+    class RejectReport(w.WorkflowCallback):
+        def on_report(self, report):
+            if report.execution is None:
+                raise OSError("report failed")
+
+    attempts = []
+
+    def reject_checkpoint(self, key, value):
+        attempts.append(key)
+        raise RuntimeError("save failed")
+
+    monkeypatch.setattr(w.MemoryWorkflowCache, "__setitem__", reject_checkpoint)
+    org = w.MemoryWorkflowOrganizer(callbacks=RejectReport())
+    with pytest.raises(OSError, match="report failed") as error:
+        optimize_workflow(org, w.DefaultWorkflowExecutor(), config, n_trials=1)
+    assert attempts == [config]
+    assert any("save failed" in note for note in error.value.__notes__)
 
 
 def test_failed_trial_report_preserves_objective_error(config):

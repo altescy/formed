@@ -24,6 +24,8 @@ class Metrics(Mapping[str, float]):
     step: int | None
 
     def __init__(self, values: Mapping[str, float], step: int | None = None) -> None:
+        if step is not None and (isinstance(step, bool) or not isinstance(step, int)):
+            raise TypeError("Expected an integer iteration index")
         if not isinstance(values, Mapping):
             raise TypeError(f"Expected a mapping of metrics, got {type(values)}")
         snapshot: dict[str, float] = {}
@@ -50,7 +52,4 @@ class Metrics(Mapping[str, float]):
     def from_json(cls, data: JsonValue, /) -> Self:
         if not isinstance(data, dict) or not isinstance(values := data.get("values"), dict):
             raise ValueError("Expected a metrics mapping")
-        step = data.get("step")
-        if step is not None and not isinstance(step, int):
-            raise ValueError("Expected an integer iteration index")
-        return cls(cast(Mapping[str, float], values), step=step)
+        return cls(cast(Mapping[str, float], values), step=cast(int | None, data.get("step")))

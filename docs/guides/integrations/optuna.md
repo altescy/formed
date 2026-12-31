@@ -191,6 +191,9 @@ Optuna updates a private SQLite database during the search. By default,
 formed saves the study to the session cache once at the end of each
 invocation. A failed objective also saves the failed trial before the error
 propagates. Metrics are reported after each trial, including pruned trials.
+If a progress callback raises an exception after a trial finishes, formed
+tries to save any unpublished trials before propagating the reporting error.
+A failure during this save is attached to the original error as a note.
 
 For long searches, use `--checkpoint-interval 10` on the CLI or
 `checkpoint_interval=10` in Python to save every ten trials as well.
@@ -205,8 +208,12 @@ starts a new study. Each checkpoint contains two files.
 
 | File | Contents |
 | --- | --- |
-| `summary.json` | The same cumulative counts and best trial as the CLI output. Use `best_trial.execution_id` to find the best workflow execution. |
+| `summary.json` | A human-readable export of the CLI summary. Use `best_trial.execution_id` to find the best workflow execution. |
 | `optuna.db` | An Optuna SQLite database with the study, trial parameters, states, objective values, intermediate reports and execution IDs. |
+
+Resume, `state.restore()` and `state.summary` need only `optuna.db`.
+A missing or edited `summary.json` has no effect on the study. The next
+checkpoint writes a fresh export.
 
 With the filesystem organizer above, look under
 `.formed/sessions/quadratic-python/cache/<instance_id>/v2/<fingerprint>/`.
@@ -296,12 +303,24 @@ With MLflow, compare the following parameters in the run table.
 | --- | --- | --- |
 | Session | `annotations.optuna.objective.direction` | Optimization direction |
 | Session | `annotations.optuna.search_space.x.high` | Upper bound of the search for `x` |
-| Execution | `annotations.optuna.trial.number` | Trial number |
+| Execution | `annotations.optuna.trial.number` | Trial number in the study |
+| Execution | `annotations.optuna.resume_count` | Session opening, starting at zero |
 | Execution | `annotations.optuna.params.x` | Value suggested by Optuna |
 | Execution | `steps.evaluate.x` | Step input after Jsonnet evaluation |
 
-The parent run also records trial counts, objective and current best value.
-Enable `log_execution_metrics` to record final scores on child execution runs.
+The parent run records progress after every trial. Its MLflow step normally
+matches the zero-based `trial_number`. If you resume from an older checkpoint,
+MLflow keeps the interrupted run's progress and appends new points after it.
+For example, after reporting trials 0 through 4 with only trial 0 saved,
+the next point has MLflow step 5 and `trial_number` 1. Counts and the best
+trial reflect the restored study plus new trials. If the resumed study has
+no completed trials, `best_trial` and `best_value` report NaN until one completes.
+
+Use `annotations.optuna.resume_count` to distinguish executions with the same
+trial number. Match the run name to `trial.user_attrs["formed.execution_id"]`
+to identify the execution in the saved study. Enable `log_execution_metrics`
+to record final scores on child execution runs.
+
 The MLflow organizer publishes the checkpoint in the parent run. Read the
 `formed.workflow.cache.<fingerprint>` tag to find the current slot. For a
 local file store, open `cache/<fingerprint>/<slot>/`. For a remote store,

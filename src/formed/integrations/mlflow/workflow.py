@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, TypeVar, Union, cast,
 
 import mlflow
 import mlflow.artifacts
-from filelock import FileLock
+from filelock import BaseFileLock, FileLock
 from mlflow.entities import Experiment as MlflowExperiment
 from mlflow.tracking.client import MlflowClient
 
@@ -183,20 +183,28 @@ class MlflowRunCache(WorkflowCache):
             raise ValueError("Invalid cache fingerprint")
         return f"formed.workflow.cache.{key.fingerprint}"
 
-    def _slot(self, key: ICacheKey[Any]) -> str | None:
-        slot = self._client.get_run(self._run_id).data.tags.get(self._tag(key))
+    def _slot(self, tag: str) -> str | None:
+        slot = self._client.get_run(self._run_id).data.tags.get(tag)
         return slot if slot in ("0", "1") else None
 
     def __contains__(self, key: ICacheKey[Any], /) -> bool:
-        return self._slot(key) is not None
+        return self._slot(self._tag(key)) is not None
+
+    def _lock(self, tag: str) -> BaseFileLock | nullcontext[None]:
+        if self._local is None:
+            return nullcontext()
+        # Keep the lock outside the entry, which can be removed as a unit.
+        return FileLock(self._local / "cache" / f"{tag}.lock")
 
     def __getitem__(self, key: ICacheKey[T], /) -> T:
-        slot = self._slot(key)
-        if slot is None:
-            raise KeyError(key)
-        location = f"cache/{key.fingerprint}/{slot}"
-        if self._local is not None:
-            return cast(T, restore_stream(key.format.read(self._local / location)))
+        tag = self._tag(key)
+        with self._lock(tag):
+            slot = self._slot(tag)
+            if slot is None:
+                raise KeyError(key)
+            location = f"cache/{key.fingerprint}/{slot}"
+            if self._local is not None:
+                return cast(T, restore_stream(key.format.read(self._local / location)))
 
         # Some formats return lazy values backed by the extracted files.
         directory = DEFAULT_MLFLOW_DIRECTORY / self._run_id / location
@@ -219,28 +227,31 @@ class MlflowRunCache(WorkflowCache):
             staged = Path(tmp) / "data"
             staged.mkdir()
             key.format.write(value, staged)
-            current = self._slot(key)
-            slot = "1" if current == "0" else "0"
-            if self._local is not None:
-                target = self._local / location / slot
-                if target.exists():
-                    shutil.rmtree(target)
-                self._client.log_artifacts(self._run_id, str(staged), f"{location}/{slot}")
-            else:
-                # A remote directory upload merges old files with new ones.
-                # Replace a single object even when the format changes filenames.
-                archive = shutil.make_archive(str(Path(tmp) / slot), "zip", staged)
-                self._client.log_artifact(self._run_id, archive, location)
-            self._client.set_tag(self._run_id, tag, slot)
-            if self._local is not None and current is not None:
-                shutil.rmtree(self._local / location / current, ignore_errors=True)
+            with self._lock(tag):
+                current = self._slot(tag)
+                slot = "1" if current == "0" else "0"
+                if self._local is not None:
+                    target = self._local / location / slot
+                    if target.exists():
+                        shutil.rmtree(target)
+                    self._client.log_artifacts(self._run_id, str(staged), f"{location}/{slot}")
+                else:
+                    # A remote directory upload merges old files with new ones.
+                    # Replace a single object even when the format changes filenames.
+                    archive = shutil.make_archive(str(Path(tmp) / slot), "zip", staged)
+                    self._client.log_artifact(self._run_id, archive, location)
+                self._client.set_tag(self._run_id, tag, slot)
+                if self._local is not None and current is not None:
+                    shutil.rmtree(self._local / location / current, ignore_errors=True)
 
     def __delitem__(self, key: ICacheKey[Any], /) -> None:
-        if key not in self:
-            raise KeyError(key)
-        self._client.delete_tag(self._run_id, self._tag(key))
-        if self._local is not None:
-            shutil.rmtree(self._local / "cache" / key.fingerprint, ignore_errors=True)
+        tag = self._tag(key)
+        with self._lock(tag):
+            if self._slot(tag) is None:
+                raise KeyError(key)
+            self._client.delete_tag(self._run_id, tag)
+            if self._local is not None:
+                shutil.rmtree(self._local / "cache" / key.fingerprint, ignore_errors=True)
 
 
 def _find_session_run(
@@ -281,6 +292,7 @@ class MlflowWorkflowCallback(WorkflowCallback):
         self._experiment_name = experiment_name
         self._execution_run: Optional[MlflowRun] = None
         self._session_run: MlflowRun | None = None
+        self._session_step_offset: int | None = None
         self._execution_log: Optional[LogCapture] = None
         self._execution_log_token: Optional[contextvars.Token] = None
         self._step_log: dict[WorkflowStepInfo, LogCapture] = {}
@@ -331,6 +343,7 @@ class MlflowWorkflowCallback(WorkflowCallback):
                     stack.callback(self._client.set_terminated, run_id, status=MlflowRunStatus.FAILED.value)
                 raise
         self._session_run = run
+        self._session_step_offset = 0 if creating else None
 
     @contextmanager
     def _finish_run(self, run_id: str, status: MlflowRunStatus) -> Iterator[None]:
@@ -690,7 +703,17 @@ class MlflowWorkflowCallback(WorkflowCallback):
             if self._execution_run is not None:
                 self._log_metrics(self._execution_run.info.run_id, report.value)
         elif self._session_run is not None:
-            self._log_metrics(self._session_run.info.run_id, report.value)
+            metrics = report.value
+            if metrics.step is not None:
+                # A checkpoint can predate the last reported step. MLflow selects
+                # the highest step as the current value, even across resumptions.
+                if self._session_step_offset is None:
+                    previous = self._session_run.data.to_proto().metrics
+                    last = max((metric.step for metric in previous), default=-1)
+                    self._session_step_offset = max(0, last + 1 - metrics.step)
+                if self._session_step_offset:
+                    metrics = Metrics(metrics, step=metrics.step + self._session_step_offset)
+            self._log_metrics(self._session_run.info.run_id, metrics)
 
 
 @WorkflowOrganizer.register("mlflow")

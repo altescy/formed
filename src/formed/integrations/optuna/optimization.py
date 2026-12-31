@@ -142,15 +142,20 @@ def _summary(study: optuna.Study, counts: Counter[TrialState] | None = None) -> 
 
 @dataclasses.dataclass(frozen=True)
 class OptimizationState:
-    """A detached SQLite snapshot and its human-readable trial summary."""
+    """A detached SQLite snapshot of one Optuna study."""
 
     database: bytes = dataclasses.field(repr=False)
-    summary_json: str
+    # Reuse the live study's summary when publishing a checkpoint. A restored
+    # snapshot needs only SQLite, even if the human-readable export is missing.
+    _summary: dict[str, Any] | None = dataclasses.field(default=None, repr=False, compare=False)
 
     @property
     def summary(self) -> dict[str, Any]:
-        """Read the CLI summary without opening SQLite or mutating the cached snapshot."""
-        return json.loads(self.summary_json)
+        """Return independent counts and best-trial information for this study."""
+        if self._summary is not None:
+            return copy.deepcopy(self._summary)
+        with _storage(self.database) as (_, storage):
+            return _summary(optuna.load_study(study_name=None, storage=storage))
 
     def restore(self) -> optuna.Study:
         """Load an independent study for inspection with Optuna's default sampler and pruner."""
@@ -163,13 +168,11 @@ class OptimizationStateFormat(Format[OptimizationState]):
 
     def write(self, artifact: OptimizationState, directory: Path) -> None:
         (directory / "optuna.db").write_bytes(artifact.database)
-        (directory / "summary.json").write_text(artifact.summary_json, encoding="utf-8")
+        summary = json.dumps(artifact.summary, indent=2, ensure_ascii=False)
+        (directory / "summary.json").write_text(summary + "\n", encoding="utf-8")
 
     def read(self, directory: Path) -> OptimizationState:
-        return OptimizationState(
-            (directory / "optuna.db").read_bytes(),
-            (directory / "summary.json").read_text(encoding="utf-8"),
-        )
+        return OptimizationState((directory / "optuna.db").read_bytes())
 
 
 @dataclasses.dataclass(frozen=True)
@@ -370,7 +373,11 @@ def optimize_workflow(
                     tags=tags,
                     annotations={
                         **base.annotations,
-                        "optuna": {"trial": {"number": trial.number}, "params": dict(trial.params)},
+                        "optuna": {
+                            "trial": {"number": trial.number},
+                            "resume_count": session.state.resume_count,
+                            "params": dict(trial.params),
+                        },
                     },
                 ),
             )
@@ -393,8 +400,7 @@ def optimize_workflow(
         def save() -> None:
             nonlocal pending
             if not isinstance(session.cache, EmptyWorkflowCache):
-                summary = json.dumps(_summary(study, counts), indent=2, ensure_ascii=False)
-                session.cache[config] = OptimizationState(path.read_bytes(), summary + "\n")
+                session.cache[config] = OptimizationState(path.read_bytes(), _summary(study, counts))
             pending = 0
 
         def on_trial_end(study: optuna.Study, trial: FrozenTrial) -> None:
@@ -404,6 +410,7 @@ def optimize_workflow(
             if trial.state == TrialState.FAIL or (checkpoint_interval is not None and pending >= checkpoint_interval):
                 save()
             metrics: dict[str, float] = {
+                "trial_number": trial.number,
                 "completed_trials": counts[TrialState.COMPLETE],
                 "pruned_trials": counts[TrialState.PRUNED],
                 "failed_trials": counts[TrialState.FAIL],
@@ -415,7 +422,18 @@ def optimize_workflow(
                 assert best.value is not None
                 metrics["best_value"] = best.value
                 metrics["best_trial"] = best.number
-            report(Metrics(metrics, step=trial.number))
+            elif session.resumed:
+                # A discarded trial may have set a best value in a progress sink.
+                metrics["best_value"] = metrics["best_trial"] = math.nan
+            try:
+                report(Metrics(metrics, step=trial.number))
+            except Exception:
+                # The trial is final. A reporting error must not discard it or
+                # retry a checkpoint that has already been published.
+                with cleanup_stack() as cleanup:
+                    if pending:
+                        cleanup.callback(save)
+                    raise
 
         try:
             study.optimize(objective, n_trials=n_trials, timeout=timeout, callbacks=[on_trial_end])
