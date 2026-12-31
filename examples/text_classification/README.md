@@ -99,10 +99,9 @@ Fine-tuning BERT-base-uncased on emotion classification:
 
 ## Hyperparameter tuning with Optuna
 
-Run the same search on either of the toy sort-detection models. Each trial
-trains an LSTM for up to three epochs on 256 generated examples. The objective
-is the loss on 64 validation examples after training. The search never loads
-the test split.
+Tune the learning rate and dropout of either toy LSTM. Each trial trains
+on 1,024 generated examples for up to five epochs. Optuna minimizes the
+final loss on 256 validation examples. The search never loads the test split.
 
 ### Set up
 
@@ -121,49 +120,55 @@ same tracking URI, database and `mlruns/` directory when resuming.
 Start with `search.jsonnet` to see what Optuna samples, scores and prunes.
 Open the adjacent `workflow.jsonnet` to see how each trial trains and
 evaluates the model. Each workflow reuses its toy model and data setup.
+The Flax workflow omits unused example IDs from batches so that changing
+IDs across batches does not trigger JAX recompilation.
 
 | Experiment | Search | Trial workflow | Toy definitions |
 | --- | --- | --- | --- |
 | Torch | [search.jsonnet](configs/optuna_torch/search.jsonnet) | [workflow.jsonnet](configs/optuna_torch/workflow.jsonnet) | [toy_torch.jsonnet](configs/toy_torch.jsonnet) |
 | Flax | [search.jsonnet](configs/optuna_flax/search.jsonnet) | [workflow.jsonnet](configs/optuna_flax/workflow.jsonnet) | [toy_flax.jsonnet](configs/toy_flax.jsonnet) |
 
-### Run two trials, then add two more
+### Run four trials, then add eight more
 
-Choose either backend or run both. The first invocation completes two
-trials to establish a baseline for the median pruner. The second invocation
-restores the same session and adds two trials. Each command prints a JSON
-summary with cumulative counts and the best trial's parameters, loss and
-execution ID.
+Choose either backend or run both. The first command samples four random
+combinations of learning rate and dropout. Note `best_trial.value` in the
+JSON summary. The second command resumes the same session and runs eight
+more trials. The TPE sampler uses the first four results to suggest promising
+combinations and updates its suggestions as more trials finish.
+
+Use a fresh session ID if you ran an earlier version of the example. Keep
+the same ID for all three commands within each experiment.
 
 #### Torch
 
 ```bash
-uv run --no-sync python -m formed optuna optimize configs/optuna_torch/search.jsonnet --session-id torch-sort --n-trials 2
-uv run --no-sync python -m formed optuna optimize configs/optuna_torch/search.jsonnet --session-id torch-sort --resume --n-trials 2
-uv run --no-sync python -m textclf.check_optuna torch torch-sort
+uv run --no-sync python -m formed optuna optimize configs/optuna_torch/search.jsonnet --session-id torch-sort-tpe --n-trials 4
+uv run --no-sync python -m formed optuna optimize configs/optuna_torch/search.jsonnet --session-id torch-sort-tpe --resume --n-trials 8
+uv run --no-sync python -m textclf.check_optuna torch torch-sort-tpe
 ```
 
 #### Flax
 
 ```bash
-uv run --no-sync python -m formed optuna optimize configs/optuna_flax/search.jsonnet --session-id flax-sort --n-trials 2
-uv run --no-sync python -m formed optuna optimize configs/optuna_flax/search.jsonnet --session-id flax-sort --resume --n-trials 2
-uv run --no-sync python -m textclf.check_optuna flax flax-sort
+uv run --no-sync python -m formed optuna optimize configs/optuna_flax/search.jsonnet --session-id flax-sort-tpe --n-trials 4
+uv run --no-sync python -m formed optuna optimize configs/optuna_flax/search.jsonnet --session-id flax-sort-tpe --resume --n-trials 8
+uv run --no-sync python -m textclf.check_optuna flax flax-sort-tpe
 ```
 
 ### Verify the search
 
-After resuming, expect `n_trials` to increase from 2 to 4. Run
-[`textclf.check_optuna`](textclf/check_optuna.py) after either invocation to compare the execution
-IDs in `optuna.db` with the MLflow child runs, check the trial count and
-best execution in `summary.json`, and print each trial's `val/loss` history.
-The first two execution IDs should stay the same.
+After resuming, `n_trials` should increase from 4 to 12. Compare
+`best_trial.value` across the two summaries. A lower value means that a
+later trial improved on the initial four. The first four execution IDs
+stay the same. [`textclf.check_optuna`](textclf/check_optuna.py) checks
+the trial history against MLflow and `summary.json`, then prints each
+trial's intermediate `val/loss` values.
 
-Each epoch takes eight training batches. A complete trial normally reports
-at steps 8, 16 and 24. A pruned trial retains the value that triggered
-the interruption and skips the final `validation` step. Pruning depends
-on observed losses. If all four trials complete, repeat the resume command
-to sample more configurations.
+With a batch size of 32, each epoch takes 32 training steps. A complete
+trial reports at steps 32, 64, 96, 128 and 160. The median pruner waits
+for five completed trials and at least three epochs of the current trial
+(`n_warmup_steps: 96`). This gives slower starts time to catch up. A pruned
+trial retains its last report and skips the final `validation` step.
 
 To inspect the same runs in the MLflow UI, start the server from this
 directory and open the URL it prints.
@@ -172,8 +177,14 @@ directory and open the URL it prints.
 uv run --no-sync mlflow ui --backend-store-uri "$MLFLOW_TRACKING_URI"
 ```
 
-In the `Default` experiment, expand the session run.
-Open its Artifacts tab and find `cache/<fingerprint>/<revision>/`. The tag
+In the `Default` experiment, plot `objective` and `best_value` against the
+trial number on the session run. Each completed trial contributes an
+`objective` point. The `best_value` curve drops only when a trial beats
+the previous minimum. A flat stretch is normal, especially if an early
+trial performed well. Neither improvement nor pruning is guaranteed.
+Repeat the resume command to try another eight combinations.
+
+Open the session run's Artifacts tab and find `cache/<fingerprint>/<revision>/`. The tag
 `formed.workflow.cache.<fingerprint>` gives the latest revision. Open
 `summary.json` to see the CLI summary and copy `best_trial.execution_id`
 to locate the best child run. Download `optuna.db` for the full trial
@@ -181,7 +192,7 @@ history. The separate `mlflow.db` tracks all runs in this experiment.
 
 | Run | What to check |
 | --- | --- |
-| `torch-sort` or `flax-sort` | One parent across both invocations, search settings under `annotations.optuna.*`, `completed_trials`, `pruned_trials`, `best_trial` and `best_value` |
+| `torch-sort-tpe` or `flax-sort-tpe` | One parent across both invocations, search settings under `annotations.optuna.*`, `completed_trials`, `pruned_trials`, `best_trial` and `best_value` |
 | Execution ID | One child per trial. Check `annotations.optuna.trial.number` against the checkpoint. A completed trial has `validation/loss`. A pruned execution is marked `KILLED`. |
 | `model` | Sampled dropout and learning rate under Parameters, training curves and the intermediate `val/loss` used for pruning |
 | `validation` | Final `loss` and `accuracy` for a completed trial |
@@ -214,8 +225,8 @@ Use `--checkpoint-interval N` for longer searches to reduce full database
 uploads. The default saves every trial. With a longer interval, interruption
 can leave completed MLflow runs outside the last saved checkpoint.
 
-The example omits a sampler seed because a fixed seed can cause the random
-sampler to repeat earlier suggestions when it restarts.
+The sampler has no fixed seed, so independent searches can follow different
+paths even with the same training data.
 
 Use a new session ID after changing the search or model. Increment the
 search definition's `version` when editing imported Jsonnet files or Python

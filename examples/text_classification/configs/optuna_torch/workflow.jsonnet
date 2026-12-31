@@ -4,8 +4,8 @@ local ref(name) = { type: 'ref', ref: name };
 
 {
   steps: {
-    train_dataset: toy.train_dataset { num_examples: 256 },
-    val_dataset: toy.val_dataset { num_examples: 64 },
+    train_dataset: toy.train_dataset { num_examples: 1024 },
+    val_dataset: toy.val_dataset { num_examples: 256 },
     datamodule: toy.datamodule,
 
     model: {
@@ -20,7 +20,7 @@ local ref(name) = { type: 'ref', ref: name };
           type: 'default',
           optimizer: { type: 'torch.optim:Adam', lr: params.learning_rate },
         },
-        max_epochs: 3,
+        max_epochs: 5,
         logging_strategy: 'epoch',
         logging_interval: 1,
         logging_first_step: false,

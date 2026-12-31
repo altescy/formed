@@ -4,9 +4,10 @@ local ref(name) = { type: 'ref', ref: name };
 
 {
   steps: {
-    train_dataset: toy.train_dataset { num_examples: 256 },
-    val_dataset: toy.val_dataset { num_examples: 64 },
-    datamodule: toy.datamodule,
+    train_dataset: toy.train_dataset { num_examples: 1024 },
+    val_dataset: toy.val_dataset { num_examples: 256 },
+    // Omit unused IDs so each batch's static metadata stays the same under JAX JIT.
+    datamodule: toy.datamodule { datamodule+: { id: null } },
 
     model: {
       type: 'flax::train',
@@ -20,7 +21,7 @@ local ref(name) = { type: 'ref', ref: name };
           type: 'default',
           optimizer: { type: 'optax:adam', learning_rate: params.learning_rate },
         },
-        max_epochs: 3,
+        max_epochs: 5,
         logging_strategy: 'epoch',
         logging_interval: 1,
         logging_first_step: false,
