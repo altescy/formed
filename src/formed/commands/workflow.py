@@ -1,17 +1,17 @@
 import argparse
 import pathlib
 import sys
-from collections.abc import Sequence
 from logging import getLogger
 
-from formed.settings import load_formed_settings
 from formed.workflow import (
     WorkflowExecutionID,
     WorkflowExecutionInfo,
     WorkflowExecutionMetadata,
     WorkflowGraph,
 )
+from formed.workflow.organizer import ExecutionAlreadyExistsError
 
+from .cli import get_settings
 from .subcommand import Subcommand
 
 logger = getLogger(__name__)
@@ -19,13 +19,7 @@ logger = getLogger(__name__)
 
 @Subcommand.register("workflow")
 class WorkflowCommand(Subcommand):
-    def setup(self) -> None:
-        self.parser.add_argument(
-            "--settings",
-            type=str,
-            default=None,
-            help="workflow environment settings file path",
-        )
+    """Manage workflows."""
 
 
 @WorkflowCommand.register("run")
@@ -63,8 +57,7 @@ class WorkflowRunCommand(Subcommand):
         )
 
     def run(self, args: argparse.Namespace) -> None:
-        formed_settings = load_formed_settings(args.settings)
-        settings = formed_settings.workflow
+        settings = get_settings(args).workflow
         config_path = pathlib.Path(args.config)
 
         logger.info(f"Load workflow from {config_path}")
@@ -72,21 +65,18 @@ class WorkflowRunCommand(Subcommand):
         if args.step is not None:
             graph = graph.get_subgraph(args.step)
 
-        tags: Sequence[str] = tuple({*settings.tags, *(args.tags or [])})
+        tags = tuple(dict.fromkeys((*settings.tags, *(args.tags or ()))))
         execution = WorkflowExecutionInfo(
             graph,
             id=args.execution_id,
             metadata=WorkflowExecutionMetadata(tags=tags),
         )
 
-        organizer = settings.organizer
-        executor = settings.executor
-
-        if execution.id is not None and organizer.exists(execution.id):
-            logger.error(f"Execution {execution.id} already exists")
+        try:
+            settings.organizer.run(settings.executor, execution)
+        except ExecutionAlreadyExistsError as exc:
+            logger.error("%s", exc)
             sys.exit(1)
-
-        organizer.run(executor, execution)
 
 
 @WorkflowCommand.register("remove")
@@ -99,9 +89,7 @@ class WorkflowRemoveCommand(Subcommand):
         )
 
     def run(self, args: argparse.Namespace) -> None:
-        formed_settings = load_formed_settings(args.settings)
-        settings = formed_settings.workflow
-        organizer = settings.organizer
+        organizer = get_settings(args).workflow.organizer
 
         if not organizer.exists(args.execution_id):
             logger.error(f"Execution {args.execution_id} does not exist")
@@ -124,12 +112,6 @@ class WorkflowVisualizeCommand(Subcommand):
             default=sys.stdout,
             help="output file path",
         )
-        self.parser.add_argument(
-            "--settings",
-            type=str,
-            default=None,
-            help="workflow environment settings file path",
-        )
 
     def run(self, args: argparse.Namespace) -> None:
         from io import StringIO
@@ -137,9 +119,7 @@ class WorkflowVisualizeCommand(Subcommand):
         from rich.console import Console
         from rich.panel import Panel
 
-        formed_settings = load_formed_settings(args.settings)
-        settings = formed_settings.workflow
-        organizer = settings.organizer
+        organizer = get_settings(args).workflow.organizer
 
         config_path = pathlib.Path(args.config)
 
@@ -167,19 +147,13 @@ class WorkflowSchemaCommand(Subcommand):
             default=sys.stdout,
             help="output file path",
         )
-        self.parser.add_argument(
-            "--settings",
-            type=str,
-            default=None,
-            help="workflow environment settings file path",
-        )
 
     def run(self, args: argparse.Namespace) -> None:
         import json
 
         from formed.workflow.jsonschema import generate_workflow_schema
 
-        load_formed_settings(args.settings)
+        get_settings(args)
 
         schema = generate_workflow_schema()
         json.dump(schema, args.output, indent=2)

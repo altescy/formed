@@ -45,7 +45,7 @@ from formed.integrations.torch.workflow import (
     evaluate_torch_model,
     predict,
 )
-from formed.workflow import DefaultWorkflowExecutor, MemoryWorkflowCache, WorkflowGraph
+from formed.workflow import DefaultWorkflowExecutor, MemoryWorkflowCache, Metrics, WorkflowGraph
 
 
 @dataclasses.dataclass
@@ -438,7 +438,7 @@ class TestEvaluateTorchModel:
             random_seed=42,
         )
 
-        assert isinstance(metrics, dict)
+        assert isinstance(metrics, Metrics)
         assert "loss" in metrics
         assert "accuracy" in metrics
         assert all(isinstance(v, float) for v in metrics.values())

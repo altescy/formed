@@ -1,19 +1,24 @@
 import contextvars
+import dataclasses
+import json
 import os
 import shutil
-from collections.abc import Sequence
-from contextlib import suppress
+import tempfile
+import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext, suppress
 from logging import getLogger
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Optional, TypeVar, Union, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, TypeVar, Union, cast, overload
 
 import mlflow
 import mlflow.artifacts
-from filelock import BaseFileLock, FileLock
+from filelock import FileLock
 from mlflow.entities import Experiment as MlflowExperiment
 from mlflow.tracking.client import MlflowClient
 
+from formed.common.ctxutils import cleanup_stack
 from formed.common.logutils import (
     LogCapture,
     _current_log_capture,
@@ -21,19 +26,26 @@ from formed.common.logutils import (
 )
 from formed.types import JsonValue
 from formed.workflow import (
+    ICacheKey,
+    Metrics,
     WorkflowCache,
     WorkflowCallback,
+    MultiWorkflowCallback,
+    WorkflowExecutionStatus,
     WorkflowExecutionContext,
     WorkflowExecutionID,
     WorkflowExecutionInfo,
     WorkflowExecutor,
     WorkflowGraph,
     WorkflowOrganizer,
-    WorkflowStep,
+    WorkflowReport,
+    WorkflowSessionContext,
+    WorkflowSessionID,
+    WorkflowSessionInfo,
+    WorkflowSessionState,
     WorkflowStepContext,
     WorkflowStepInfo,
-    WorkflowStepResultFlag,
-    WorkflowStepStatus,
+    use_execution_context,
     use_step_context,
 )
 from formed.workflow.utils import restore_stream
@@ -45,7 +57,7 @@ from .utils import (
     MlflowRunStatus,
     MlflowTag,
     WorkflowCacheStatus,
-    fetch_mlflow_run,
+    WorkflowRunType,
     get_mlflow_experiment,
 )
 
@@ -68,6 +80,9 @@ logger = getLogger(__name__)
 T = TypeVar("T")
 
 _MLFLOW_EXPERIMENT = contextvars.ContextVar[Optional[MlflowExperiment]]("_MLFLOW_EXPERIMENT", default=None)
+_STEP_RUNS = contextvars.ContextVar[dict[str, tuple[WorkflowExecutionContext, MlflowClient, str]]](
+    "_STEP_RUNS", default={}
+)
 
 
 @WorkflowCache.register("mlflow")
@@ -86,111 +101,139 @@ class MlflowWorkflowCache(WorkflowCache):
         self._directory = Path(directory or self._DEFAULT_DIRECTORY)
         self._directory.mkdir(parents=True, exist_ok=True)
 
-    def _get_step_cache_dir(self, step_info: WorkflowStepInfo) -> Path:
-        run = mlflow_utils.fetch_mlflow_run(
-            self._client,
-            self._experiment_name,
-            step_info=step_info,
+    def _cached_runs(self, key: ICacheKey[Any]) -> Iterator[MlflowRun]:
+        if not key.fingerprint.isalnum():
+            raise ValueError("Invalid cache fingerprint")
+        runs = mlflow_utils.fetch_mlflow_runs(
+            self._client, self._experiment_name, run_type=WorkflowRunType.STEP, step_info=key.fingerprint
         )
-        mlflow_artifact_dir = mlflow_utils.get_mlflow_local_artifact_storage_path(run) if run is not None else None
-        if mlflow_artifact_dir is not None:
-            return mlflow_artifact_dir / self._CACHE_DIRNAME
-        return self._directory / step_info.fingerprint
+        for run in runs:
+            if run.data.tags.get(MlflowTag.MLFACTORY_STEP_CACHE_STATUS.value) == WorkflowCacheStatus.ACTIVE.value:
+                yield run
 
-    def _get_step_cache_lock(self, step_info: WorkflowStepInfo) -> BaseFileLock:
-        return FileLock(str(self._get_step_cache_dir(step_info).with_suffix(".lock")))
+    def _directory_for(self, run: MlflowRun, key: ICacheKey[Any]) -> Path:
+        local = mlflow_utils.get_mlflow_local_artifact_storage_path(run)
+        if local is not None:
+            return local / self._CACHE_DIRNAME
+        return self._directory / run.info.run_id / key.fingerprint
 
-    def __getitem__(self, step_info: WorkflowStepInfo[WorkflowStep[T]]) -> T:
-        if step_info not in self:
-            raise KeyError(step_info)
-        step_cache_dir = self._get_step_cache_dir(step_info)
-        with self._get_step_cache_lock(step_info):
-            if not step_cache_dir.exists():
-                try:
-                    mlflow_utils.download_mlflow_artifacts(
-                        self._client,
-                        self._experiment_name,
-                        step_info,
-                        step_cache_dir,
-                        artifact_path=self._CACHE_DIRNAME,
-                    )
-                except FileNotFoundError:
-                    raise KeyError(step_info)
-                except Exception:
-                    shutil.rmtree(step_cache_dir, ignore_errors=True)
-                    raise
-            return cast(T, restore_stream(step_info.format.read(step_cache_dir)))
-
-    def __setitem__(self, step_info: WorkflowStepInfo[WorkflowStep[T]], value: T) -> None:
-        run = mlflow_utils.fetch_mlflow_run(
-            self._client,
-            self._experiment_name,
-            step_info=step_info,
-        )
+    def __getitem__(self, key: ICacheKey[T], /) -> T:
+        run = next(self._cached_runs(key), None)
         if run is None:
-            raise RuntimeError(f"Run for step {step_info} not found")
-        elif run.info.status != MlflowRunStatus.RUNNING.value:
+            raise KeyError(key)
+        directory = self._directory_for(run, key)
+        with FileLock(directory.with_suffix(".lock")):
+            if not directory.exists():
+                if mlflow_utils.is_mlflow_using_local_artifact_storage(run):
+                    raise KeyError(key)
+                with tempfile.TemporaryDirectory(dir=self._directory) as tmp:
+                    path = self._client.download_artifacts(run.info.run_id, self._CACHE_DIRNAME, tmp)
+                    Path(path).rename(directory)
+            return cast(T, restore_stream(key.format.read(directory)))
+
+    def __setitem__(self, key: ICacheKey[T], value: T, /) -> None:
+        run = _current_step_run(self._experiment_name)
+        if run is None or run.data.tags.get(MlflowTag.MLFACTORY_STEP_FINGERPRINT.value) != key.fingerprint:
+            raise RuntimeError(f"No active MLflow step for cache key {key}")
+        if run.info.status != MlflowRunStatus.RUNNING.value:
             raise ValueError(f"Run {run.info.run_id} is not running")
-        step_cache_dir = self._get_step_cache_dir(step_info)
-        with self._get_step_cache_lock(step_info):
-            mlflow_utils.update_mlflow_tags(
-                self._client,
-                run,
-                {MlflowTag.MLFACTORY_STEP_CACHE_STATUS: WorkflowCacheStatus.PENDING.value},
-            )
+        directory = self._directory_for(run, key)
+        with FileLock(directory.with_suffix(".lock")):
+            tag = MlflowTag.MLFACTORY_STEP_CACHE_STATUS
+            mlflow_utils.update_mlflow_tags(self._client, run, {tag: WorkflowCacheStatus.PENDING.value})
             try:
-                step_cache_dir.mkdir(parents=True, exist_ok=True)
-                step_info.format.write(value, step_cache_dir)
+                directory.mkdir(parents=True, exist_ok=True)
+                key.format.write(value, directory)
                 if not mlflow_utils.is_mlflow_using_local_artifact_storage(run):
-                    mlflow_utils.upload_mlflow_artifacts(
-                        self._client,
-                        self._experiment_name,
-                        step_info,
-                        step_cache_dir,
-                        artifact_path=self._CACHE_DIRNAME,
-                    )
-            except Exception as e:
-                mlflow_utils.update_mlflow_tags(
-                    self._client,
-                    run,
-                    {MlflowTag.MLFACTORY_STEP_CACHE_STATUS: WorkflowCacheStatus.INACTIVE.value},
-                )
-                raise e
-            else:
-                mlflow_utils.update_mlflow_tags(
-                    self._client,
-                    run,
-                    {MlflowTag.MLFACTORY_STEP_CACHE_STATUS: WorkflowCacheStatus.ACTIVE.value},
-                )
+                    self._client.log_artifacts(run.info.run_id, str(directory), self._CACHE_DIRNAME)
+            except BaseException:
+                mlflow_utils.update_mlflow_tags(self._client, run, {tag: WorkflowCacheStatus.INACTIVE.value})
+                raise
+            mlflow_utils.update_mlflow_tags(self._client, run, {tag: WorkflowCacheStatus.ACTIVE.value})
 
-    def __delitem__(self, step_info: WorkflowStepInfo) -> None:
-        run = mlflow_utils.fetch_mlflow_run(
-            self._client,
-            self._experiment_name,
-            step_info=step_info,
-        )
-        if run is None:
-            raise KeyError(step_info)
-        mlflow_utils.update_mlflow_tags(
-            self._client,
-            run,
-            {MlflowTag.MLFACTORY_STEP_CACHE_STATUS: WorkflowCacheStatus.INACTIVE.value},
-        )
-        if not mlflow_utils.is_mlflow_using_local_artifact_storage(run):
-            step_cache_dir = self._get_step_cache_dir(step_info)
-            with self._get_step_cache_lock(step_info):
-                shutil.rmtree(step_cache_dir, ignore_errors=True)
+    def __delitem__(self, key: ICacheKey[Any], /) -> None:
+        # Overlapping producers can publish more than one copy of a key.
+        runs = list(self._cached_runs(key))
+        if not runs:
+            raise KeyError(key)
+        for run in runs:
+            mlflow_utils.update_mlflow_tags(
+                self._client, run, {MlflowTag.MLFACTORY_STEP_CACHE_STATUS: WorkflowCacheStatus.INACTIVE.value}
+            )
+            if not mlflow_utils.is_mlflow_using_local_artifact_storage(run):
+                directory = self._directory_for(run, key)
+                with FileLock(directory.with_suffix(".lock")):
+                    shutil.rmtree(directory, ignore_errors=True)
 
-    def __contains__(self, step_info: WorkflowStepInfo) -> bool:
-        run = mlflow_utils.fetch_mlflow_run(
-            self._client,
-            self._experiment_name,
-            step_info=step_info,
-        )
-        return (
-            run is not None
-            and run.data.tags.get(MlflowTag.MLFACTORY_STEP_CACHE_STATUS) == WorkflowCacheStatus.ACTIVE.value
-        )
+    def __contains__(self, key: ICacheKey[Any], /) -> bool:
+        return next(self._cached_runs(key), None) is not None
+
+
+class MlflowRunCache(WorkflowCache):
+    """Store independent cache entries in one MLflow run.
+
+    Publish a revision only after all files have been uploaded. A failed
+    upload leaves the last successful revision readable.
+    """
+
+    def __init__(self, run_id: str, mlflow_client: MlflowClient | None = None) -> None:
+        self._client = mlflow_client or MlflowClient()
+        self._run_id = run_id
+
+    @staticmethod
+    def _tag(key: ICacheKey[Any]) -> str:
+        if not key.fingerprint.isalnum():
+            raise ValueError("Invalid cache fingerprint")
+        return f"formed.workflow.cache.{key.fingerprint}"
+
+    def _revision(self, key: ICacheKey[Any]) -> str | None:
+        return self._client.get_run(self._run_id).data.tags.get(self._tag(key))
+
+    def __contains__(self, key: ICacheKey[Any], /) -> bool:
+        return self._revision(key) is not None
+
+    def __getitem__(self, key: ICacheKey[T], /) -> T:
+        revision = self._revision(key)
+        if not revision or not revision.isalnum():
+            raise KeyError(key)
+        location = f"cache/{key.fingerprint}/{revision}"
+        path = self._client.download_artifacts(self._run_id, location)
+        return cast(T, restore_stream(key.format.read(Path(path))))
+
+    def __setitem__(self, key: ICacheKey[T], value: T, /) -> None:
+        tag = self._tag(key)
+        revision = uuid.uuid4().hex
+        with tempfile.TemporaryDirectory() as tmp:
+            key.format.write(value, Path(tmp))
+            self._client.log_artifacts(self._run_id, tmp, f"cache/{key.fingerprint}/{revision}")
+        self._client.set_tag(self._run_id, tag, revision)
+
+    def __delitem__(self, key: ICacheKey[Any], /) -> None:
+        if key not in self:
+            raise KeyError(key)
+        self._client.delete_tag(self._run_id, self._tag(key))
+
+
+def _find_session_run(
+    client: MlflowClient, experiment_name: str, session_id: WorkflowSessionID, instance_id: str | None = None
+) -> MlflowRun | None:
+    # Keep exact matching for IDs that cannot be used as MLflow string literals.
+    filters = []
+    for tag, value in ((MlflowTag.SESSION_ID, session_id), (MlflowTag.SESSION_INSTANCE, instance_id)):
+        if value is not None and "'" not in value and "\\" not in value:
+            filters.append(f"tags.{tag.value} = '{value}'")
+    runs = mlflow_utils.fetch_mlflow_runs(
+        client, experiment_name, run_type=WorkflowRunType.SESSION, additional_filters=" AND ".join(filters) or None
+    )
+    return next(
+        (
+            run
+            for run in runs
+            if run.data.tags.get(MlflowTag.SESSION_ID.value) == session_id
+            and (instance_id is None or run.data.tags.get(MlflowTag.SESSION_INSTANCE.value) == instance_id)
+        ),
+        None,
+    )
 
 
 @WorkflowCallback.register("mlflow")
@@ -208,13 +251,87 @@ class MlflowWorkflowCallback(WorkflowCallback):
         self._client = mlflow_client or MlflowClient()
         self._experiment_name = experiment_name
         self._execution_run: Optional[MlflowRun] = None
+        self._session_run: MlflowRun | None = None
         self._execution_log: Optional[LogCapture] = None
         self._execution_log_token: Optional[contextvars.Token] = None
         self._step_log: dict[WorkflowStepInfo, LogCapture] = {}
-        self._step_log_tokens: dict[WorkflowStepInfo, contextvars.Token] = {}
+        self._step_tokens: dict[WorkflowStepInfo, tuple[contextvars.Token, contextvars.Token]] = {}
         self._log_execution_metrics = log_execution_metrics
         self._step_run_ids: dict[str, str] = {}
         self._dependents_map: dict[str, set[str]] = {}
+
+    def on_session_start(self, session_context: WorkflowSessionContext) -> None:
+        info = session_context.info
+        run = _find_session_run(self._client, self._experiment_name, info.id, info.instance_id)
+        params: mlflow_utils.MlflowParams = {}
+        # The organizer validates resumes. An external recorder may have failed
+        # before persisting its first run, even though the session exists.
+        creating = run is None
+        if run is not None:
+            if not session_context.resumed:
+                raise ValueError(f"MLflow session {info.id!r} already exists")
+            if run.info.status == MlflowRunStatus.RUNNING.value:
+                raise RuntimeError(f"MLflow session {info.id!r} is already active")
+            self._client.update_run(run.info.run_id, status=MlflowRunStatus.RUNNING.value)
+        else:
+            params = mlflow_utils.flatten_params({"annotations": dict(info.metadata.annotations)})
+            experiment = get_mlflow_experiment(self._experiment_name)
+            run = self._client.create_run(
+                experiment.experiment_id,
+                run_name=str(info.id),
+                tags={
+                    **dict.fromkeys(info.metadata.tags, ""),
+                    MlflowTag.MLFACTORY_RUN_TYPE.value: WorkflowRunType.SESSION.value,
+                    MlflowTag.SESSION_ID.value: str(info.id),
+                    MlflowTag.SESSION_INSTANCE.value: info.instance_id,
+                },
+            )
+
+        run_id = run.info.run_id
+        try:
+            if creating:
+                self._client.log_dict(run_id, info.json(), "session.json")
+                for name, value in params.items():
+                    self._client.log_param(run_id, name, value)
+            self._client.set_tag(run_id, MlflowTag.SESSION_STATE.value, json.dumps(session_context.state.json()))
+        except BaseException:
+            with cleanup_stack() as stack:
+                if creating:
+                    stack.callback(self._client.delete_run, run_id)
+                else:
+                    stack.callback(self._client.set_terminated, run_id, status=MlflowRunStatus.FAILED.value)
+                raise
+        self._session_run = run
+
+    @contextmanager
+    def _finish_run(self, run_id: str, status: MlflowRunStatus) -> Iterator[None]:
+        """Terminate the run after its final artifacts and metrics have been logged."""
+        with cleanup_stack() as stack:
+            stack.callback(lambda: self._client.set_terminated(run_id, status=status.value))
+            try:
+                yield
+            except BaseException as exc:
+                if status == MlflowRunStatus.FINISHED:
+                    status = MlflowRunStatus.from_execution_status(WorkflowExecutionStatus.from_error(exc))
+                raise
+
+    def on_session_end(self, session_context: WorkflowSessionContext) -> None:
+        assert self._session_run is not None
+        run_id = self._session_run.info.run_id
+        self._session_run = None
+        state = session_context.state
+        with self._finish_run(run_id, MlflowRunStatus.from_execution_status(state.status)):
+            try:
+                self._client.log_dict(run_id, state.json(), f"history/{state.resume_count}.json")
+                self._client.set_tag(run_id, MlflowTag.SESSION_STATE.value, json.dumps(state.json()))
+            except BaseException as exc:
+                if state.status == WorkflowExecutionStatus.COMPLETED:
+                    state = dataclasses.replace(state, status=WorkflowExecutionStatus.from_error(exc))
+                with cleanup_stack() as stack:
+                    stack.callback(
+                        self._client.set_tag, run_id, MlflowTag.SESSION_STATE.value, json.dumps(state.json())
+                    )
+                    raise
 
     def on_execution_start(
         self,
@@ -224,74 +341,74 @@ class MlflowWorkflowCallback(WorkflowCallback):
         execution_info = execution_context.info
         if execution_info.id is None:
             execution_info.id = mlflow_utils.generate_new_execution_id(self._client, self._experiment_name)
-        install_log_capture()
-        self._execution_log = LogCapture()
-        self._execution_log_token = _current_log_capture.set(self._execution_log)
-        self._execution_run = mlflow_utils.add_mlflow_run(
+        execution_run = mlflow_utils.add_mlflow_run(
             self._client,
             self._experiment_name,
             execution_info,
+            parent_run_id=self._session_run.info.run_id if self._session_run and execution_info.session_id else None,
         )
-        # Use WorkflowExecutionInfo.to_json_dict() for proper serialization
-        self._client.log_dict(
-            run_id=self._execution_run.info.run_id,
-            dictionary=execution_info.json(),
-            artifact_file=self._EXECUTION_METADATA_ARTIFACT_FILENAME,
-        )
+        try:
+            self._client.log_dict(
+                run_id=execution_run.info.run_id,
+                dictionary=execution_info.json(),
+                artifact_file=self._EXECUTION_METADATA_ARTIFACT_FILENAME,
+            )
 
-        # Initialize tracking for notes
-        self._dependents_map = self._build_dependents_map(execution_info.graph)
-        self._step_run_ids = {}
+            # Initialize tracking for notes
+            self._dependents_map = self._build_dependents_map(execution_info.graph)
+            self._step_run_ids = {}
 
-        # Register run IDs for steps that are already cached so that dependency
-        # links in notes still point to the existing MLflow runs.
-        cache = execution_context.cache
-        if cache is not None:
-            for step_name, step_info in execution_info.graph._step_info.items():
-                if step_info in cache:
-                    run = mlflow_utils.fetch_mlflow_run(
-                        self._client,
-                        self._experiment_name,
-                        step_info=step_info,
-                    )
+            # Register run IDs for steps that are already cached so that dependency
+            # links in notes still point to the existing MLflow runs.
+            cache = execution_context.cache
+            if cache is not None:
+                for step_name, step_info in execution_info.graph._step_info.items():
+                    if isinstance(cache, MlflowWorkflowCache) and cache._experiment_name == self._experiment_name:
+                        run = next(cache._cached_runs(step_info), None)
+                    elif step_info in cache:
+                        run = mlflow_utils.fetch_mlflow_run(self._client, self._experiment_name, step_info=step_info)
+                    else:
+                        continue
                     if run is not None:
                         self._step_run_ids[step_name] = run.info.run_id
 
-        # Set initial execution note
-        initial_note = self._generate_execution_note_markdown(
-            execution_info,
-            self._step_run_ids,
-            self._dependents_map,
-        )
-        self._update_run_note(self._execution_run.info.run_id, initial_note)
+            # Set initial execution note
+            initial_note = self._generate_execution_note_markdown(
+                execution_info,
+                self._step_run_ids,
+                self._dependents_map,
+            )
+            self._update_run_note(execution_run.info.run_id, initial_note)
+        except BaseException:
+            self._client.set_terminated(execution_run.info.run_id, status=MlflowRunStatus.FAILED.value)
+            raise
+        self._execution_run = execution_run
+        install_log_capture()
+        self._execution_log = LogCapture(parent=_current_log_capture.get() if execution_info.session_id else None)
+        self._execution_log_token = _current_log_capture.set(self._execution_log)
 
     def on_execution_end(
         self,
         execution_context: "WorkflowExecutionContext",
     ) -> None:
-        assert self._execution_run is not None
-        mlflow_utils.terminate_mlflow_run(
-            self._client,
-            self._experiment_name,
-            execution_context.state,
-        )
+        run, self._execution_run = self._execution_run, None
+        log, self._execution_log = self._execution_log, None
+        assert run is not None
         if self._execution_log_token is not None:
             _current_log_capture.reset(self._execution_log_token)
             self._execution_log_token = None
-        if self._execution_log is not None:
-            self._client.log_text(
-                run_id=self._execution_run.info.run_id,
-                text=self._execution_log.format_records(),
-                artifact_file=self._LOG_FILENAME,
-            )
-            self._execution_log = None
-        self._execution_run = None
+        status = MlflowRunStatus.from_execution_status(execution_context.state.status)
+        with self._finish_run(run.info.run_id, status):
+            if log is not None:
+                self._client.log_text(run.info.run_id, log.format_records(), self._LOG_FILENAME)
 
     def on_step_start(
         self,
         step_context: WorkflowStepContext,
         execution_context: WorkflowExecutionContext,
     ) -> None:
+        if step_context.state.cached:
+            return
         assert self._execution_run is not None
         step_info = step_context.info
         run = mlflow_utils.add_mlflow_run(
@@ -300,35 +417,45 @@ class MlflowWorkflowCallback(WorkflowCallback):
             step_info,
             parent_run_id=self._execution_run.info.run_id,
         )
-        self._client.log_dict(
-            run_id=run.info.run_id,
-            dictionary=step_info.json(),
-            artifact_file=self._STEP_METADATA_ARTIFACT_FILENAME,
-        )
+        try:
+            self._client.log_dict(
+                run_id=run.info.run_id,
+                dictionary=step_info.json(),
+                artifact_file=self._STEP_METADATA_ARTIFACT_FILENAME,
+            )
+
+            # Store step run ID
+            self._step_run_ids[step_info.name] = run.info.run_id
+
+            # Set step note
+            step_note = self._generate_step_note_markdown(
+                step_info,
+                execution_context.info,
+                self._step_run_ids,
+                self._dependents_map,
+            )
+            self._update_run_note(run.info.run_id, step_note)
+
+            # Update execution note with new run ID
+            execution_note = self._generate_execution_note_markdown(
+                execution_context.info,
+                self._step_run_ids,
+                self._dependents_map,
+            )
+            self._update_run_note(self._execution_run.info.run_id, execution_note)
+        except BaseException:
+            self._client.set_terminated(run.info.run_id, status=MlflowRunStatus.FAILED.value)
+            raise
         install_log_capture()
         parent_capture = _current_log_capture.get()
         self._step_log[step_info] = LogCapture(parent=parent_capture)
-        self._step_log_tokens[step_info] = _current_log_capture.set(self._step_log[step_info])
-
-        # Store step run ID
-        self._step_run_ids[step_info.name] = run.info.run_id
-
-        # Set step note
-        step_note = self._generate_step_note_markdown(
-            step_info,
-            execution_context.info,
-            self._step_run_ids,
-            self._dependents_map,
+        # Each recorder binds its own experiment for the duration of this step.
+        self._step_tokens[step_info] = (
+            _current_log_capture.set(self._step_log[step_info]),
+            _STEP_RUNS.set(
+                {**_STEP_RUNS.get(), self._experiment_name: (execution_context, self._client, run.info.run_id)}
+            ),
         )
-        self._update_run_note(run.info.run_id, step_note)
-
-        # Update execution note with new run ID
-        execution_note = self._generate_execution_note_markdown(
-            execution_context.info,
-            self._step_run_ids,
-            self._dependents_map,
-        )
-        self._update_run_note(self._execution_run.info.run_id, execution_note)
 
     def _build_dependents_map(self, graph: WorkflowGraph) -> dict[str, set[str]]:
         """Build reverse dependency map: step_name -> set of steps that depend on it."""
@@ -498,40 +625,43 @@ class MlflowWorkflowCallback(WorkflowCallback):
         execution_context: WorkflowExecutionContext,
     ) -> None:
         step_info = step_context.info
-        mlflow_utils.terminate_mlflow_run(
-            self._client,
-            self._experiment_name,
-            step_context.state,
-        )
-        if (token := self._step_log_tokens.pop(step_info, None)) is not None:
-            _current_log_capture.reset(token)
-        if (step_log := self._step_log.pop(step_info, None)) is not None:
-            run = mlflow_utils.fetch_mlflow_run(
-                self._client,
-                self._experiment_name,
-                step_info=step_info,
-            )
-            if run is None:
-                raise RuntimeError(f"Run for step {step_info} not found")
-            self._client.log_text(
-                run_id=run.info.run_id,
-                text=step_log.format_records(),
-                artifact_file=self._LOG_FILENAME,
-            )
-            if (
-                WorkflowStepResultFlag.METRICS in WorkflowStepResultFlag.get_flags(step_info)
-                and step_context.state.status == WorkflowStepStatus.COMPLETED
-            ):
-                metrics = step_context.result
-                if not isinstance(metrics, dict):
-                    raise TypeError(f"Expected dict, got {type(metrics)}")
-                for key, value in metrics.items():
-                    self._client.log_metric(run.info.run_id, key, value)
+        # Cache hits only contribute to execution metrics. The original
+        # producer's run has already been closed.
+        run_id = None if step_context.state.cached else self._step_run_ids[step_info.name]
+        status = MlflowRunStatus.from_step_status(step_context.state.status)
+        with self._finish_run(run_id, status) if run_id is not None else nullcontext():
+            if run_id is not None:
+                log_token, run_token = self._step_tokens.pop(step_info)
+                _STEP_RUNS.reset(run_token)
+                _current_log_capture.reset(log_token)
+                if (log := self._step_log.pop(step_info, None)) is not None:
+                    self._client.log_text(run_id, log.format_records(), self._LOG_FILENAME)
+            metrics = step_context.result
+            if status == MlflowRunStatus.FINISHED and isinstance(metrics, Metrics):
+                if run_id is not None:
+                    self._log_metrics(run_id, metrics)
                 if self._log_execution_metrics:
                     assert self._execution_run is not None
-                    for key, value in metrics.items():
-                        key = f"{step_info.name}/{key}"
-                        self._client.log_metric(self._execution_run.info.run_id, key, value)
+                    self._log_metrics(self._execution_run.info.run_id, metrics, prefix=f"{step_info.name}/")
+
+    def _log_metrics(self, run_id: str, metrics: Metrics, prefix: str = "") -> None:
+        for key, value in metrics.items():
+            self._client.log_metric(run_id, prefix + key, value, step=metrics.step)
+
+    def on_report(self, report: WorkflowReport[object]) -> None:
+        if not isinstance(report.value, Metrics):
+            return
+        if report.step is not None:
+            # Never append to a previous execution's step run on cache hits.
+            if not report.step.state.cached:
+                run_id = self._step_run_ids.get(report.step.info.name)
+                if run_id is not None:
+                    self._log_metrics(run_id, report.value)
+        elif report.execution is not None:
+            if self._execution_run is not None:
+                self._log_metrics(self._execution_run.info.run_id, report.value)
+        elif self._session_run is not None:
+            self._log_metrics(self._session_run.info.run_id, report.value)
 
 
 @WorkflowOrganizer.register("mlflow")
@@ -546,33 +676,44 @@ class MlflowWorkflowOrganizer(WorkflowOrganizer):
         self._client = MlflowClient()
         self._experiment_name = experiment_name
 
-        cache = cache or MlflowWorkflowCache(
-            experiment_name=experiment_name,
-            mlflow_client=self._client,
+        cache = (
+            cache
+            if cache is not None
+            else MlflowWorkflowCache(
+                experiment_name=experiment_name,
+                mlflow_client=self._client,
+            )
         )
-        if callbacks is None:
-            callbacks = []
-        elif isinstance(callbacks, WorkflowCallback):
-            callbacks = [callbacks]
-        if any(isinstance(callback, MlflowWorkflowCallback) for callback in callbacks):
+        super().__init__(cache, callbacks)
+        # The organizer's recorder opens first and closes last, even when
+        # configured explicitly inside a composite callback.
+        others = list(self.callback)
+        recorders = [
+            cb for cb in others if isinstance(cb, MlflowWorkflowCallback) and cb._experiment_name == experiment_name
+        ]
+        if len(recorders) > 1:
+            raise ValueError(f"Multiple MLflow callbacks for experiment {experiment_name!r}")
+        if recorders:
+            recorder = recorders[0]
+            others.remove(recorder)
             if log_execution_metrics is not None:
                 logger.warning(
                     "Ignoring `log_execution_metrics` parameter because `MlflowWorkflowCallback` is already present"
                 )
         else:
-            mlflow_callback = MlflowWorkflowCallback(
+            recorder = MlflowWorkflowCallback(
                 experiment_name,
                 mlflow_client=self._client,
                 log_execution_metrics=log_execution_metrics or False,
             )
-            callbacks = [mlflow_callback] + list(callbacks)
-
-        super().__init__(cache, callbacks)
+        self.callback = MultiWorkflowCallback([recorder, *others])
 
     def run(
         self,
         executor: WorkflowExecutor,
         execution: Union[WorkflowGraph, WorkflowExecutionInfo],
+        *,
+        callback: WorkflowCallback | None = None,
     ) -> WorkflowExecutionContext:
         cxt = contextvars.copy_context()
 
@@ -581,11 +722,27 @@ class MlflowWorkflowOrganizer(WorkflowOrganizer):
         def _run() -> WorkflowExecutionContext:
             experiment = get_mlflow_experiment(self._experiment_name)
             _MLFLOW_EXPERIMENT.set(experiment)
-            return super_run(executor, execution)
+            return super_run(executor, execution, callback=callback)
 
         return cxt.run(_run)
 
-    def get(self, execution_id: WorkflowExecutionID) -> Optional[WorkflowExecutionContext]:
+    def _session_cache(self, info: WorkflowSessionInfo) -> WorkflowCache:
+        run = _find_session_run(self._client, self._experiment_name, info.id, info.instance_id)
+        if run is None:
+            raise KeyError(info.id)
+        return MlflowRunCache(run.info.run_id, self._client)
+
+    def _get_session(self, session_id: WorkflowSessionID) -> WorkflowSessionContext | None:
+        run = _find_session_run(self._client, self._experiment_name, session_id)
+        if run is None:
+            return None
+        info = WorkflowSessionInfo.from_json(mlflow.artifacts.load_dict(f"runs:/{run.info.run_id}/session.json"))
+        state = WorkflowSessionState.from_json(json.loads(run.data.tags[MlflowTag.SESSION_STATE.value]))
+        if info.id != session_id or state.session_id != session_id:
+            raise ValueError(f"Invalid record for session {session_id!r}")
+        return WorkflowSessionContext(info, state, self)
+
+    def _get_execution(self, execution_id: WorkflowExecutionID) -> Optional[WorkflowExecutionContext]:
         run = mlflow_utils.fetch_mlflow_run(
             self._client,
             self._experiment_name,
@@ -607,22 +764,43 @@ class MlflowWorkflowOrganizer(WorkflowOrganizer):
         execution_state = mlflow_utils.get_execution_state_from_run(run)
         return WorkflowExecutionContext(execution_info, execution_state, self.cache, self.callback)
 
-    def exists(self, execution_id: WorkflowExecutionID) -> bool:
+    def exists(self, key: WorkflowExecutionID | WorkflowSessionID, /) -> bool:
+        if isinstance(key, WorkflowSessionID):
+            return super().exists(key)
         run = mlflow_utils.fetch_mlflow_run(
             self._client,
             self._experiment_name,
-            execution_info=execution_id,
+            execution_info=key,
         )
         return run is not None
 
-    def remove(self, execution_id: WorkflowExecutionID) -> None:
+    def remove(self, key: WorkflowExecutionID | WorkflowSessionID, /) -> None:
+        if isinstance(key, WorkflowSessionID):
+            with self._session_lock(key):
+                run = _find_session_run(self._client, self._experiment_name, key)
+                if run is None:
+                    return
+                if run.info.status == MlflowRunStatus.RUNNING.value:
+                    raise RuntimeError(f"MLflow session {key!r} is already active")
+                self._client.delete_run(run.info.run_id)
+            return
+
         for run in mlflow_utils.fetch_mlflow_runs(
             self._client,
             self._experiment_name,
-            execution_info=execution_id,
-            with_children=True,
+            execution_info=key,
         ):
             logger.info(f"Removing run {run.info.run_id}")
+            for child in list(mlflow_utils.fetch_child_mlflow_runs(self._client, self._experiment_name, run)):
+                tags = child.data.tags
+                if (
+                    tags.get(MlflowTag.MLFACTORY_RUN_TYPE.value) == WorkflowRunType.STEP.value
+                    and tags.get(MlflowTag.MLFACTORY_STEP_CACHE_STATUS.value) == WorkflowCacheStatus.ACTIVE.value
+                ):
+                    # A cache hit in another execution references this exact run.
+                    self._client.delete_tag(child.info.run_id, MlflowTag.MLFLOW_PARENT_RUN_ID.value)
+                else:
+                    self._client.delete_run(child.info.run_id)
             self._client.delete_run(run.info.run_id)
 
 
@@ -748,15 +926,18 @@ def use_mlflow_experiment() -> Optional[MlflowExperiment]:
     return _MLFLOW_EXPERIMENT.get()
 
 
+def _current_step_run(experiment_name: str) -> MlflowRun | None:
+    """Resolve the producer by execution and step, never by the latest matching fingerprint."""
+    binding = _STEP_RUNS.get().get(experiment_name)
+    step = use_step_context()
+    if binding is None or step is None or step.state.cached:
+        return None
+    execution, client, run_id = binding
+    return client.get_run(run_id) if execution is use_execution_context() else None
+
+
 def use_mlflow_logger() -> Optional[MlflowLogger]:
     if (experiment := use_mlflow_experiment()) is None:
         return None
-
-    if (context := use_step_context()) is None:
-        return None
-
-    client = MlflowClient()
-    if (run := fetch_mlflow_run(client, experiment, step_info=context.info)) is None:
-        return None
-
-    return MlflowLogger(run)
+    run = _current_step_run(experiment.name)
+    return MlflowLogger(run) if run is not None else None

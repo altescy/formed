@@ -35,6 +35,9 @@ Homepage = "https://altescy.jp/formed"
 formed = "formed.__main__:run"
 
 [project.optional-dependencies]
+optuna = [
+    "optuna>=4.0",
+]
 flax = [
     "flax>=0.10",
 ]
@@ -62,6 +65,7 @@ sentence-transformers = [
     "transformers[torch]>=4.0",
 ]
 all = [
+    "optuna>=4.0",
     "datasets>=2.0",
     "flax>=0.10",
     "mlflow>=2.0",

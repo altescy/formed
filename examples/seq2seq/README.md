@@ -18,8 +18,9 @@ steps, and workflow are unchanged.
 
 The workflow generates training, validation, and test datasets, trains the
 character vocabularies in a DataModule, and trains the model with `torch::train`.
-An evaluation callback reports validation loss and explicitly named
-teacher-forced metrics to MLflow after each epoch. The evaluator receives its
+The trainer uses `workflow.use_reporter()` to report validation loss and
+explicitly named teacher-forced metrics. The MLflow organizer records them
+on the training step run after each epoch. The evaluator receives its
 task metrics through configuration, following the same DI pattern as the text
 classification example. A `torch::evaluate` step records those metrics on the
 test set, while a separate generation-evaluation step records autoregressive

@@ -111,16 +111,26 @@ def your_awesome_step(
 
 ### Reusing results
 
-The filesystem cache publishes a result only after the format finishes writing it.
-New entries live under `cache/v2/<fingerprint>/`. Earlier entries could contain incomplete
-streams, so the first run recomputes them. The old files and links from historical
-executions remain on disk.
+The filesystem cache writes each result to a new directory and switches the
+`cache/v2/<fingerprint>` symlink atomically. If a write stops before the
+switch, the previous result is still available. Use the stable link to read
+the current result. Earlier releases could leave incomplete streams, so the
+first run recomputes those entries. Historical execution links stay intact.
 
-Each consumer gets a separate iterator. The sequential executor can stream uncached
-results lazily. When several consumers share a stream, memory use grows with the
-distance between their read positions. The async executor buffers the full stream.
-A cancelled async step cancels the execution unless another step failed, in which
-case the failure takes precedence.
+Each consumer gets a separate iterator. The sequential executor reads uncached
+streams on demand. Reports and exceptions from an iterator belong to the
+producing step. Its end hooks run when the iterator finishes or raises. If a
+consumer stops early, the executor closes the producer before execution end
+without reading the remaining items. With several consumers, memory use grows
+with the distance between their read positions.
+
+The async executor buffers streams in memory. Each step has one task per
+execution. Dependents wait for the same task and observe the same producer
+failure. Each consumer reads persisted results from the cache, even on the
+first execution. With the filesystem cache, mutating a result in one consumer
+leaves the next consumer's input unchanged. If a step fails, its dependents
+do not run. Independent branches can finish. A cancelled step cancels the
+execution unless another step failed.
 
 ### Inspecting execution records
 
@@ -129,6 +139,295 @@ Use a single directory name for each filesystem execution ID and step name.
 record, including metadata and the archived graph, or `None` if it is missing.
 Use this method to inspect records without constructing Python objects. Reserve
 `get()` and artifact loading for trusted records, as they can restore pickled values.
+
+### Describing an execution
+
+Use `tags` to group records and `annotations` to describe how a graph was created.
+For example, two runs might use the same graph but come from different comparisons.
+
+```python
+from formed import workflow
+
+organizer = workflow.FilesystemWorkflowOrganizer()
+execution = workflow.WorkflowExecutionInfo(
+    workflow.WorkflowGraph.from_jsonnet("a.jsonnet"),
+    metadata=workflow.WorkflowExecutionMetadata(
+        tags=["benchmark"],
+        annotations={"comparison": {"name": "baseline", "index": 1}},
+    ),
+)
+run = organizer.run(workflow.DefaultWorkflowExecutor(), execution)
+saved = organizer.get(run.info.id)
+print(saved.info.metadata.annotations["comparison"])
+```
+
+Both execution and session annotations accept a mapping of strings to JSON
+values. They default to an empty dictionary. Metadata construction copies the
+input, including nested objects and arrays. Treat the resulting mapping as
+read-only. To change annotations, create new metadata with `dataclasses.replace`.
+Annotations do not affect step fingerprints or cache reuse. Put values that
+control the computation in the graph as step inputs.
+
+### Grouping executions in a session
+
+Use a session to group related runs, even when their graphs differ. Only runs on
+the organizer that opened the session join it. Sessions share the usual step cache.
+
+```python
+from formed import workflow
+
+organizer = workflow.FilesystemWorkflowOrganizer()
+executor = workflow.DefaultWorkflowExecutor()
+metadata = workflow.WorkflowSessionMetadata(tags=["comparison"], annotations={"purpose": "baseline comparison"})
+
+session_id = workflow.WorkflowSessionID("baseline")
+with organizer.session(session_id, metadata=metadata) as session:
+    first = organizer.run(executor, workflow.WorkflowGraph.from_jsonnet("a.jsonnet"))
+    assert first.info.session_id == session.info.id
+
+# A later process can open the same directory and resume a completed session.
+with organizer.session(session_id, resume=True):
+    second = organizer.run(executor, workflow.WorkflowGraph.from_jsonnet("b.jsonnet"))
+    print(second.info.id, second.info.session_id)
+```
+
+Omit the ID to generate one. Creating a duplicate ID, resuming a missing ID,
+nesting sessions, or supplying different metadata on resume raises an error.
+Session annotations describe the group. Executions keep their own annotations
+even when a key also appears on the session. Organizers that persist execution
+records require unique execution IDs across sessions and standalone runs.
+Omit the execution ID to let the storage backend assign one.
+Use `workflow.use_session_context()` inside a step to access the session. It
+returns `None` outside a session.
+
+The ID type selects the record for `get`, `exists` and `remove`. A session
+and an execution can have the same name. When reading an ID from a string
+such as a JSON field, wrap it in the corresponding type.
+
+```python
+session = organizer.get(workflow.WorkflowSessionID("baseline"))
+execution = organizer.get(workflow.WorkflowExecutionID("baseline"))
+```
+
+`organizer.get(session_id)` returns the session's definition and most recent
+state, or `None` for an unknown ID. Each opening ends in `COMPLETED` on normal exit,
+`CANCELED` on keyboard interrupt, async cancellation or an uncaught
+`WorkflowExecutionAborted`, or `FAILURE` on another unhandled exception. A caught execution failure lets the session continue.
+Callbacks receive `on_session_start` and `on_session_end` for each opening.
+
+- The memory organizer keeps session records and caches for its lifetime.
+  It does not retain execution contexts. Use the result of `run()` or a
+  callback to observe individual executions.
+- The filesystem organizer locks the session while open and stores its current
+  record, history and log under `sessions/<id>/`. A released lock allows
+  recovery after a process interruption.
+- MLflow groups execution runs under one session run across resumptions.
+  Use a single writer per session. An MLflow run still marked running must be
+  terminated before resuming it. When a filesystem organizer uses an MLflow
+  callback, the filesystem record determines whether a session can resume.
+  If the initial MLflow upload failed, resuming creates the missing parent
+  run and records subsequent executions there.
+
+Use `organizer.exists(session_id)` to check for a saved session.
+`organizer.remove(session_id)`
+discards its record and session cache. Executions keep their historical
+session IDs and shared step results remain available. Reusing the same
+session ID creates a new group. To delete an execution, call
+`organizer.remove(execution_id)` separately.
+
+Keep the IDs returned by `run()` to retrieve records with `organizer.get(id)`.
+Use a tracking integration such as MLflow to browse and search run history.
+MLflow finalizes each run after uploading its metrics and artifacts. A
+failed final upload marks the run as failed. Removing an execution detaches
+step runs that hold active cache entries so other executions can still read
+their results.
+
+### Comparing annotations in MLflow
+
+The MLflow organizer and callback log each run's own annotations as parameters
+under `annotations.`. Session annotations appear on the parent run. Execution
+annotations appear on the execution run, including standalone executions.
+Step runs keep their existing parameters. The original JSON structure remains
+available in `session.json` and `execution.json`. When a custom tag has the
+same name as an internal run tag, MLflow keeps the internal value so formed
+can find the execution and its parent session.
+
+| Source | MLflow parameter | Value |
+| --- | --- | --- |
+| Session annotations `{"purpose": "baseline comparison"}` | `annotations.purpose` | `baseline comparison` |
+| Execution annotations `{"comparison": {"index": 1}}` | `annotations.comparison.index` | `1` |
+| Execution annotations `{"sources": ["dev", "test"]}` | `annotations.sources.0` | `dev` |
+| Graph step input | `steps.evaluate.threshold` | `0.5` |
+
+Each scalar value gets a dotted path. Array indices start at zero. Empty
+objects and arrays appear only in the JSON artifact. Avoid ambiguous paths
+such as `{"a.b": 1, "a": {"b": 2}}`. MLflow logging raises `ValueError` when
+two values would produce the same parameter name.
+
+### Session cache
+
+`organizer.cache` shares step results across executions. Use `session.cache`
+for intermediate results that belong to a single session, such as an
+[Optuna checkpoint](integrations/optuna.md#inspect-a-checkpoint) containing
+`optuna.db` and `summary.json`. Resuming the session
+reuses those entries. Removing the session discards its cache and keeps
+the shared step cache.
+
+Both caches accept keys that implement `ICacheKey[T]`. A key provides a
+stable alphanumeric `fingerprint` and a `format` of type `Format[T]`. Include
+the computation, inputs and serialization version in the fingerprint.
+An existing `WorkflowStepInfo` already implements this interface. In memory,
+values are stored by reference, so save an immutable snapshot before
+changing any mutable state.
+
+The MLflow step cache writes to the active step run for the matching key.
+Overlapping executions with the same fingerprint each publish to their own
+run. Use `session.cache` for checkpoints that have no corresponding step.
+
+The filesystem organizer stores new entries under
+`sessions/<id>/cache/<instance_id>/`. A resumed session keeps its instance ID.
+After removal, reusing a session name creates a distinct instance. Old cache
+handles cannot read or overwrite the new instance's checkpoints.
+The MLflow organizer stores them in the parent run. Adding an MLflow callback
+to a filesystem organizer keeps the cache on the filesystem.
+
+### Extending an organizer
+
+An organizer that only supplies a step cache and callbacks can group runs
+and receive reports with no extra methods. The base organizer keeps no session
+records, so these groups cannot be resumed. To support persistent sessions,
+save the definition at session start, update the state at session end and
+implement `_get_session(session_id)`. The public `get(key)` dispatches to
+`_get_session` or `_get_execution` based on the ID type. By default,
+`exists(key)` checks whether `get(key)` returns a record. Override
+`_session_cache(info)` to store session-specific values by `info.instance_id`.
+
+Implement `remove(key)` if your store supports deletion. Check
+`isinstance(key, WorkflowSessionID)` to select the session store. The default
+implementation does nothing. Use `_session_lock(session_id)` to exclude concurrent
+opens and removals. If multiple processes share the store, extend the
+organizer's lock with a storage-specific lock, as the filesystem organizer does.
+
+### Reporting values
+
+`workflow.use_reporter()` returns a `Callable[[object], None]` that you can
+call directly or pass to a helper function. Each call to `report(value)` sends
+the value to the callbacks active at that moment, using the current session,
+execution and step. If neither a session nor an execution is active, the call
+does nothing. The same code works outside a workflow without a `None` check.
+
+```python
+from dataclasses import dataclass
+from formed import workflow
+
+@dataclass(frozen=True)
+class Progress:
+    current: int
+    total: int
+
+@workflow.step("example::process", cacheable=False)
+def process() -> int:
+    report = workflow.use_reporter()
+    for i in range(3):
+        report(Progress(i + 1, 3))
+    return 3
+
+class PrintProgress(workflow.WorkflowCallback):
+    def on_report(self, report: workflow.WorkflowReport[object]) -> None:
+        if report.step is not None and isinstance(report.value, Progress):
+            print(report.step.info.name, report.value.current, report.value.total)
+
+graph = workflow.WorkflowGraph.from_json({"steps": {"process": {"type": "example::process"}}})
+organizer = workflow.MemoryWorkflowOrganizer(callbacks=PrintProgress())
+organizer.run(workflow.DefaultWorkflowExecutor(), graph)
+```
+
+Delivery is synchronous. A callback exception propagates to the caller.
+Each report holds references to the original value and active contexts.
+Copy any data you need to keep as a snapshot. During an execution, both
+organizer callbacks and callbacks supplied to `organizer.run()` receive reports.
+Between executions, only the session's organizer callbacks receive them.
+
+### Callback lifecycle
+
+Session, execution and step callbacks start in registration order. For every
+successful start, formed calls the matching end hook once in reverse order.
+If a start fails, that callback must release any resources it acquired.
+If an end hook raises after successful work, the remaining hooks see the
+updated status, including the organizer that saves the record. Hooks that
+already ran are not repeated. Cleanup continues after a failure, and any
+original failure or cancellation takes precedence. If several end hooks
+fail, the first error propagates with the others attached as exception notes.
+The MLflow organizer starts its recorder first and ends it last, including
+when you supply the recorder explicitly. Configure at most one MLflow
+callback for the organizer's experiment.
+
+Raise `WorkflowExecutionAborted` to cancel an execution from a step or callback.
+The async executor also cancels outstanding branches when a cached step
+triggers the interruption.
+
+### Observing step results
+
+Use `on_step_end` to read `step_context.result` for a completed step.
+Both `on_step_start` and `on_step_end` run when the executor restores a result
+from cache. In that case `step_context.state.cached` is true. Repeated references
+to the same result within an execution do not repeat the hooks. A cache hit
+does not replay reports from the original step. When migrating
+callbacks that perform side effects only for freshly computed results, skip
+both hooks when `step_context.state.cached` is true.
+
+### Reporting metrics
+
+The `formed.workflow.outputs` module defines values that integrations recognize
+in intermediate reports and final step results. For example, MLflow records
+`workflow.Metrics` and Optuna uses its values to evaluate trials. Custom
+reports and step results can use any Python type.
+
+`workflow.Metrics` takes a read-only snapshot of a mapping with string keys and real numeric
+values. The optional `step` attribute identifies an iteration and stays separate
+from the metric names.
+
+```python
+from formed import workflow
+
+
+@workflow.step("example::evaluate")
+def evaluate() -> workflow.Metrics:
+    report = workflow.use_reporter()
+    for i, score in enumerate([0.6, 0.75, 0.9]):
+        report(workflow.Metrics({"accuracy": score}, step=i))
+    return workflow.Metrics({"accuracy": score})
+
+
+class PrintMetrics(workflow.WorkflowCallback):
+    def on_report(self, report: workflow.WorkflowReport[object]) -> None:
+        if isinstance(report.value, workflow.Metrics):
+            print("iteration", report.value.step, dict(report.value))
+
+    def on_step_end(self, step_context, execution_context):
+        if isinstance(step_context.result, workflow.Metrics):
+            print("final", step_context.info.name, dict(step_context.result))
+
+
+graph = workflow.WorkflowGraph.from_json({"steps": {"validation": {"type": "example::evaluate"}}})
+organizer = workflow.MemoryWorkflowOrganizer(callbacks=PrintMetrics())
+for _ in range(2):
+    organizer.run(workflow.DefaultWorkflowExecutor(), graph)
+```
+
+The first execution prints three intermediate reports and the final result.
+The second execution restores the cached `Metrics` object and prints only the
+final line. Returning a value does not call `on_report`.
+
+Downstream steps can read `metrics["accuracy"]`, call `metrics.items()` or use
+a Jsonnet reference such as `{type: 'ref', ref: 'validation.accuracy'}`.
+Use `dict(metrics)` when a downstream function needs a mutable dictionary.
+
+To migrate a step that used `WorkflowStepResultFlag.METRICS`, change its return
+type to `workflow.Metrics` and wrap the returned mapping with `workflow.Metrics(...)`.
+Optuna and MLflow recognize the returned object at runtime. A plain dictionary
+is an ordinary step result. If you set an explicit step version, increment it
+so older cached dictionaries are recomputed.
 
 ### Step Runtime Context
 
@@ -236,6 +535,19 @@ config.jsonnet  formed.yml  my_project.py
 
 $ formed workflow run config.jsonnet
 ```
+
+By default, the CLI reads `formed.yml` in the current directory if it exists.
+Use `--settings PATH` once to select a different file. The CLI imports its
+`required_modules` before building the command list, so integration commands
+also appear in `--help`.
+
+```bash
+formed --settings experiment.yml --help
+formed --settings experiment.yml workflow run config.jsonnet
+```
+
+You can also place `--settings` after `workflow` or after the subcommand.
+`formed --version` skips settings loading.
 
 ### Advanced Configuration Patterns
 

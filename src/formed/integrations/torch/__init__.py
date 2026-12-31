@@ -25,7 +25,7 @@ from .training import (
     DefaultTorchTrainingEngine,
     EarlyStoppingCallback,
     EvaluationCallback,
-    MlflowCallback,
+    GradientNormCallback,
     StopEarly,
     TorchTrainer,
     TorchTrainingCallback,
@@ -39,7 +39,7 @@ __all__ = [
     # callbacks
     "EarlyStoppingCallback",
     "EvaluationCallback",
-    "MlflowCallback",
+    "GradientNormCallback",
     "TorchTrainingCallback",
     # context
     "get_device",

@@ -12,6 +12,7 @@ from formed.workflow import (
     WorkflowCallback,
     WorkflowExecutionID,
     WorkflowExecutionInfo,
+    WorkflowExecutionMetadata,
     WorkflowGraph,
     step,
     use_step_context,
@@ -97,14 +98,10 @@ class TestWorkflowExecutionInfo:
         assert issubclass(WorkflowExecutionInfo, IJsonCompatible)
 
     def test_execution_metadata_tags(self) -> None:
-        from formed.workflow.executor import WorkflowExecutionMetadata
-
         metadata = WorkflowExecutionMetadata(tags=["foo", "bar"])
         assert metadata.tags == ("foo", "bar")
 
-    def test_execution_info_preserves_tags_through_json(self) -> None:
-        from formed.workflow.executor import WorkflowExecutionMetadata
-
+    def test_execution_info_preserves_metadata_through_json(self) -> None:
         @step("test_execution_info::dummy")
         def dummy() -> int:
             return 1
@@ -113,13 +110,27 @@ class TestWorkflowExecutionInfo:
         execution = WorkflowExecutionInfo(
             graph,
             id=WorkflowExecutionID("test-id"),
-            metadata=WorkflowExecutionMetadata(tags=["foo", "bar"]),
+            metadata=WorkflowExecutionMetadata(
+                tags=["foo", "bar"],
+                annotations={"trial": {"type": "example", "params": [1, 0.5, None]}, "__python_type__": "literal"},
+            ),
         )
 
         data = execution.json()
         restored = WorkflowExecutionInfo.from_json(data)
 
-        assert restored.metadata.tags == ("foo", "bar")
+        assert restored.metadata == execution.metadata
+        assert restored.metadata.annotations == execution.metadata.annotations
+
+        # Execution archives written before annotations were added.
+        metadata = data["metadata"]
+        assert isinstance(metadata, dict)
+        fields = metadata["__python_value__"]
+        assert isinstance(fields, dict)
+        assert fields.pop("annotations") == execution.metadata.annotations
+        legacy = WorkflowExecutionInfo.from_json(data)
+        assert legacy.metadata.tags == ("foo", "bar")
+        assert legacy.metadata.annotations == {}
 
 
 class TestAsyncSupportInDefaultExecutor:

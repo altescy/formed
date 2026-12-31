@@ -179,3 +179,117 @@ def test_child_cancellation_ends_execution_once(executor: type[WorkflowExecutor]
     with pytest.raises(asyncio.CancelledError):
         executor()(graph, callback=Status())
     assert ended == [WorkflowExecutionStatus.CANCELED]
+
+
+def test_interrupted_replacement_keeps_previous_revision(tmp_path, monkeypatch):
+    graph = WorkflowGraph.from_config({"steps": {"source": {"type": "cache_test::stream"}}})
+    source = graph["source"]
+    cache = FilesystemWorkflowCache(tmp_path)
+    cache[source] = iter([1])
+    target = cache.get_cache_dir(source)
+    replace = Path.replace
+
+    def interrupt(path, destination):
+        if destination == target:
+            raise KeyboardInterrupt
+        return replace(path, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            cache[source] = iter([2])
+    reopened = FilesystemWorkflowCache(tmp_path)
+    assert list(reopened[source]) == [1]
+    reopened[source] = iter([3])
+    assert list(reopened[source]) == [3]
+
+
+@pytest.mark.parametrize("mode", ["full", "partial", "failed"])
+def test_lazy_producer_lifetime(tmp_path, mode):
+    from formed import workflow
+
+    events = []
+    prefix = "lazy_" + mode
+
+    @step(prefix + "::source", cacheable=False)
+    def source() -> Iterator[int]:
+        report = workflow.use_reporter()
+        try:
+            report("first")
+            yield 1
+            if mode == "failed":
+                raise RuntimeError("source failed")
+            assert mode != "partial", "the executor forced a lazy stream"
+            yield 2
+        finally:
+            report("closed")
+
+    @step(prefix + "::sink", cacheable=False)
+    def sink(values: Iterator[int]) -> int:
+        result = next(values) if mode == "partial" else sum(values)
+        context = use_step_context()
+        assert context and context.info.name == "sink"
+        return result
+
+    class Watch(WorkflowCallback):
+        def on_report(self, report):
+            assert report.step is use_step_context()
+            assert report.step and report.step.info.name == "source"
+            events.append(report.value)
+
+        def on_step_end(self, step_context, execution_context):
+            if step_context.info.name == "source":
+                events.append(step_context.state.status.value)
+
+        def on_execution_end(self, execution_context):
+            events.append("execution end")
+
+    graph = WorkflowGraph.from_json(
+        {
+            "steps": {
+                "source": {"type": prefix + "::source"},
+                "sink": {"type": prefix + "::sink", "values": {"type": "ref", "ref": "source"}},
+            }
+        }
+    )
+    organizer = workflow.FilesystemWorkflowOrganizer(tmp_path, callbacks=Watch())
+    if mode == "failed":
+        with pytest.raises(RuntimeError, match="source failed"):
+            organizer.run(DefaultWorkflowExecutor(), graph)
+    else:
+        organizer.run(DefaultWorkflowExecutor(), graph)
+    assert events == ["first", "closed", "failure" if mode == "failed" else "completed", "execution end"]
+    assert use_step_context() is None
+
+
+def test_async_persisted_dependencies_are_reopened_on_first_run(tmp_path: Path) -> None:
+    observed = []
+
+    @step("cache_test::make_list", format="json")
+    def make() -> list[int]:
+        return [1]
+
+    @step("cache_test::mutate", cacheable=False)
+    def mutate(value: list[int]) -> int:
+        value.append(2)
+        return len(value)
+
+    @step("cache_test::read", cacheable=False)
+    def read(value: list[int], after: int) -> None:
+        assert after == 2
+        observed.append(value)
+
+    source: dict[str, JsonValue] = {"type": "ref", "ref": "source"}
+    graph = WorkflowGraph.from_json(
+        {
+            "steps": {
+                "source": {"type": "cache_test::make_list"},
+                "mutate": {"type": "cache_test::mutate", "value": source},
+                "read": {"type": "cache_test::read", "value": source, "after": {"type": "ref", "ref": "mutate"}},
+            }
+        }
+    )
+    cache = FilesystemWorkflowCache(tmp_path)
+    for _ in range(2):
+        AsyncWorkflowExecutor()(graph, cache=cache)
+    assert observed == [[1], [1]]

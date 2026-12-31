@@ -1,5 +1,6 @@
 import dataclasses
-from typing import Generic, Optional
+from pathlib import Path
+from typing import Generic, Optional, cast
 
 import jax
 import numpy
@@ -13,6 +14,8 @@ from formed.integrations.flax import (
     EarlyStoppingCallback,
     EvaluationCallback,
     FlaxTrainer,
+    FlaxTrainingCallback,
+    StopEarly,
     determine_ndim,
     ensure_jax_array,
     require_rngs,
@@ -24,6 +27,7 @@ from formed.integrations.flax.modules import (
     BaseSequenceVectorizer,
     TokenEmbedder,
 )
+from formed.integrations.flax.workflow import evaluate_flax_model
 from formed.integrations.ml import (
     BasicBatchSampler,
     DataLoader,
@@ -37,6 +41,7 @@ from formed.integrations.ml import (
 )
 from formed.integrations.ml.metrics import Average, MeanSquaredError, MulticlassAccuracy
 from formed.integrations.ml.types import AsBatch, AsInstance, DataModuleModeT  # noqa: F401
+from formed.workflow import Metrics
 
 
 @dataclasses.dataclass
@@ -127,6 +132,24 @@ class TestTrainingWithRegressor:
             return RegressorOutput(predictions=preds, loss=loss)
 
     @staticmethod
+    def test_evaluation_returns_metrics(regression_dataset: list[RegressionExample]) -> None:
+        datamodule = RegressionDataModule(features=TensorTransform(), target=ScalarTransform())
+        with datamodule.train():
+            instances = [datamodule.instance(example) for example in regression_dataset[:4]]
+        with use_rngs(42):
+            model = TestTrainingWithRegressor.FlaxRegressor(feature_dim=10)
+
+        result = evaluate_flax_model(
+            model,
+            RegressionEvaluator(),
+            instances,
+            lambda data: [cast(RegressionDataModule[AsBatch], datamodule.batch(data))],
+            random_seed=42,
+        )
+        assert isinstance(result, Metrics)
+        assert "loss" in result and "mean_squared_error" in result
+
+    @staticmethod
     def test_training_with_regressor(regression_dataset) -> None:
         train_data = regression_dataset[:80]
         val_data = regression_dataset[80:]
@@ -152,7 +175,12 @@ class TestTrainingWithRegressor:
         with use_rngs(42):
             model = TestTrainingWithRegressor.FlaxRegressor(feature_dim=10)
 
-            early_stop = EarlyStoppingCallback()
+            class TrackBestStep(EarlyStoppingCallback):
+                def on_training_cleanup(self) -> None:
+                    self.restored_step = self._best_step
+                    super().on_training_cleanup()
+
+            early_stop = TrackBestStep()
             trainer = FlaxTrainer(
                 train_dataloader=train_dataloader,
                 val_dataloader=val_dataloader,
@@ -161,7 +189,73 @@ class TestTrainingWithRegressor:
             )
 
             state = trainer.train(model, train_instances, val_instances)
-            assert int(state.step) == early_stop._best_step
+            assert int(state.step) == early_stop.restored_step
+            assert early_stop._best_step is early_stop._checkpointer is early_stop._directory is None
+
+    @staticmethod
+    @pytest.mark.parametrize("failure", ["start", "interrupt", "stop", "restore"])
+    def test_callback_cleanup(regression_dataset, failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        datamodule = RegressionDataModule(features=TensorTransform(), target=ScalarTransform())
+        with datamodule.train():
+            instances = [datamodule.instance(example) for example in regression_dataset[:4]]
+        events: list[str] = []
+        paths: list[Path] = []
+
+        class Checkpoint(EarlyStoppingCallback):
+            def on_training_cleanup(self) -> None:
+                events.append("checkpoint")
+                super().on_training_cleanup()
+
+        checkpoint = Checkpoint()
+
+        class Callback(FlaxTrainingCallback):
+            def on_training_start(self, trainer: object, model: object, state) -> None:
+                if failure == "start":
+                    raise ValueError("start failed")
+
+            def on_epoch_end(self, trainer: object, model: object, state, epoch) -> None:
+                assert checkpoint._directory is not None and checkpoint._checkpointer is not None
+                paths.append(Path(checkpoint._directory.name))
+                if failure == "interrupt":
+                    raise KeyboardInterrupt()
+                if failure == "stop":
+                    raise StopEarly()
+
+                def fail_restore(*args, **kwargs):
+                    raise ValueError("restore failed")
+
+                monkeypatch.setattr(checkpoint._checkpointer, "restore", fail_restore)
+
+            def on_training_end(self, trainer: object, model: object, state):
+                events.append("end")
+                return state
+
+            def on_training_cleanup(self) -> None:
+                events.append("cleanup")
+                if failure == "interrupt":
+                    raise OSError("cleanup failed")
+
+        trainer = FlaxTrainer(
+            train_dataloader=DataLoader(sampler=BasicBatchSampler(batch_size=2), collator=datamodule.batch),
+            callbacks=[EvaluationCallback(RegressionEvaluator()), checkpoint, Callback()],
+            max_epochs=1,
+        )
+        with use_rngs(42):
+            model = TestTrainingWithRegressor.FlaxRegressor(feature_dim=10)
+            if failure == "stop":
+                trainer.train(model, instances)
+                assert events == ["end", "cleanup", "checkpoint"]
+            elif failure == "interrupt":
+                with pytest.raises(KeyboardInterrupt):
+                    trainer.train(model, instances)
+                assert events == ["cleanup", "checkpoint"]
+            else:
+                with pytest.raises(ValueError, match=f"{failure} failed"):
+                    trainer.train(model, instances)
+                assert events == (["checkpoint"] if failure == "start" else ["cleanup", "checkpoint"])
+        assert checkpoint._best_step is checkpoint._checkpointer is checkpoint._directory is None
+        if failure != "start":
+            assert not paths[0].exists()
 
 
 @dataclasses.dataclass

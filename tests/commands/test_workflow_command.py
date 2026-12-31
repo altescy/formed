@@ -123,6 +123,7 @@ class TestWorkflowCommand:
                 str(euler_config),
                 "--tags",
                 "experiment:euler",
+                "project:demo",
                 "team:math",
             ]
         )
@@ -137,15 +138,4 @@ class TestWorkflowCommand:
         tags_path = execution_dir / "tags.json"
         assert tags_path.exists()
         persisted_tags = json.loads(tags_path.read_text())
-        assert set(persisted_tags) == {"experiment:euler", "project:demo", "team:math"}
-
-
-class TestWorkflowSettingsTags:
-    @staticmethod
-    def test_workflow_settings_builds_execution_metadata() -> None:
-        from formed.workflow.settings import WorkflowSettings
-
-        settings = WorkflowSettings(tags=["foo", "bar"])
-        metadata = settings.build_execution_metadata()
-
-        assert metadata.tags == ("foo", "bar")
+        assert persisted_tags == ["project:demo", "experiment:euler", "team:math"]

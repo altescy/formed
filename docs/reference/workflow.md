@@ -10,8 +10,12 @@
 - [Graph](#formed.workflow.graph)
 - [JSON Schema](#formed.workflow.jsonschema)
 - [Organizer](#formed.workflow.organizer)
+- [Outputs](#formed.workflow.outputs)
+- [Reporter](#formed.workflow.reporter)
+- [Session](#formed.workflow.session)
 - [Settings](#formed.workflow.settings)
 - [Step](#formed.workflow.step)
+- [Types](#formed.workflow.types)
 - [Utils](#formed.workflow.utils)
 
 ::: formed.workflow.archive
@@ -24,6 +28,10 @@
 ::: formed.workflow.graph
 ::: formed.workflow.jsonschema
 ::: formed.workflow.organizer
+::: formed.workflow.outputs
+::: formed.workflow.reporter
+::: formed.workflow.session
 ::: formed.workflow.settings
 ::: formed.workflow.step
+::: formed.workflow.types
 ::: formed.workflow.utils

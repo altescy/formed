@@ -29,7 +29,7 @@ Examples:
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated, cast
+from typing import cast
 
 import cloudpickle
 import orbax.checkpoint
@@ -38,7 +38,7 @@ from flax import nnx
 
 from formed.common.ctxutils import closing
 from formed.common.rich import progress
-from formed.workflow import Format, WorkflowStepResultFlag, step, use_step_logger
+from formed.workflow import Format, Metrics, step, use_step_logger
 from formed.workflow.colt import COLT_BUILDER, COLT_TYPEKEY
 from formed.workflow.utils import WorkflowJSONDecoder, WorkflowJSONEncoder
 
@@ -143,7 +143,7 @@ def evaluate_flax_model(
     dataloader: IDataLoader[ItemT, ModelInputT],
     params: ModelParamsT | None = None,
     random_seed: int | None = None,
-) -> Annotated[dict[str, float], WorkflowStepResultFlag.METRICS]:
+) -> Metrics:
     """Evaluate a Flax model on a dataset using the provided evaluator.
 
     Args:
@@ -154,7 +154,7 @@ def evaluate_flax_model(
         params: Optional model parameters to use for evaluation.
 
     Returns:
-        Dictionary of computed evaluation metrics.
+        A read-only mapping of computed evaluation metrics.
     """
 
     logger = use_step_logger(__name__)
@@ -174,4 +174,4 @@ def evaluate_flax_model(
         metrics = evaluator.compute()
         logger.info("Evaluation metrics: %s", ", ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
 
-    return metrics
+    return Metrics(metrics)

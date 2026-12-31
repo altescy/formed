@@ -1,4 +1,4 @@
-from .callbacks import EarlyStoppingCallback, EvaluationCallback, FlaxTrainingCallback, MlflowCallback
+from .callbacks import EarlyStoppingCallback, EvaluationCallback, FlaxTrainingCallback
 from .engine import DefaultFlaxTrainingEngine, FlaxTrainingEngine
 from .exceptions import StopEarly
 from .state import TrainState
@@ -9,7 +9,6 @@ __all__ = [
     "EarlyStoppingCallback",
     "EvaluationCallback",
     "FlaxTrainingCallback",
-    "MlflowCallback",
     # engine
     "DefaultFlaxTrainingEngine",
     "FlaxTrainingEngine",

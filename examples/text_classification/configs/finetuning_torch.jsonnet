@@ -124,7 +124,6 @@ local evaluator = {
           grad_scaler: {},
         },
         callbacks: [
-          { type: 'mlflow' },
           { type: 'evaluation', evaluator: evaluator },
           { type: 'early_stopping', patience: 3, metric: '+val/fbeta' },
         ],

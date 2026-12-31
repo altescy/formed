@@ -1,6 +1,17 @@
 import jax.numpy as jnp
+from flax import nnx
 
 from formed.integrations.flax.modules.weighters import BalancedByDistributionLabelWeighter, StaticLabelWeighter
+
+
+def test_fixed_weights_survive_training_state_split() -> None:
+    values = jnp.array([0.3, 0.7])
+    logits, labels = jnp.ones((1, 2)), jnp.array([1])
+    for weighter in (StaticLabelWeighter(values), BalancedByDistributionLabelWeighter(values)):
+        graph, params, stats, rngs = nnx.split(weighter, nnx.Param, nnx.BatchStat, nnx.RngState)
+        assert not params
+        restored = nnx.merge(graph, params, stats, rngs)
+        assert jnp.allclose(restored(logits, labels), weighter(logits, labels))
 
 
 class TestStaticLabelWeighter:

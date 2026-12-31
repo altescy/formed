@@ -1,4 +1,4 @@
-"""Workflow step result caching implementations.
+"""Workflow caches for step results and session state.
 
 This module provides caching backends for storing and retrieving workflow step
 results. Multiple cache implementations are available for different use cases.
@@ -28,100 +28,48 @@ import tempfile
 from collections.abc import Iterator
 from os import PathLike
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
+from typing import Any, Generic, Protocol, TypeVar, cast
 
 from colt import Registrable
 from filelock import BaseFileLock, FileLock
 
 from formed.common.dataset import Dataset
 
+from .format import Format
 from .utils import restore_stream
-
-if TYPE_CHECKING:
-    from .step import WorkflowStep, WorkflowStepInfo
-
 
 _T = TypeVar("_T")
 _U = TypeVar("_U")
-_WorkflowCacheT = TypeVar("_WorkflowCacheT", bound="WorkflowCache")
+
+
+class ICacheKey(Protocol[_T]):
+    """Identify a computation and describe how to store its value.
+
+    The fingerprint must be a stable, nonempty alphanumeric string. Include
+    the computation type, relevant inputs and serialization version.
+    """
+
+    @property
+    def fingerprint(self) -> str: ...
+
+    @property
+    def format(self) -> Format[_T]: ...
 
 
 class WorkflowCache(Registrable):
-    """Abstract base class for workflow step result caching.
+    """Store typed results by fingerprint within the scope of this cache."""
 
-    WorkflowCache provides a dict-like interface for storing and retrieving
-    step execution results, keyed by WorkflowStepInfo (which includes the
-    step's fingerprint).
-
-    Subclasses implement different storage backends (memory, filesystem, etc.).
-
-    Examples:
-        >>> # Implement custom cache
-        >>> class MyCache(WorkflowCache):
-        ...     def __getitem__(self, step_info):
-        ...         # Retrieve from custom backend
-        ...         pass
-        ...     def __setitem__(self, step_info, value):
-        ...         # Store to custom backend
-        ...         pass
-        ...     def __contains__(self, step_info):
-        ...         # Check if cached
-        ...         pass
-        ...     def __delitem__(self, step_info):
-        ...         # Remove from cache
-        ...         pass
-
-    Note:
-        - Cache keys are WorkflowStepInfo instances
-        - Fingerprints uniquely identify step configurations
-        - Thread-safety depends on implementation
-
-    """
-
-    def __getitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]") -> _T:
-        """Retrieve cached result for a step.
-
-        Args:
-            step_info: Metadata identifying the step.
-
-        Returns:
-            The cached result.
-
-        Raises:
-            KeyError: If step result is not cached.
-
-        """
+    def __getitem__(self, key: ICacheKey[_T], /) -> _T:
+        """Read a value or raise KeyError on a cache miss."""
         raise NotImplementedError
 
-    def __setitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]", value: _T) -> None:
-        """Store a step result in the cache.
-
-        Args:
-            step_info: Metadata identifying the step.
-            value: The result to cache.
-
-        """
+    def __setitem__(self, key: ICacheKey[_T], value: _T, /) -> None:
         raise NotImplementedError
 
-    def __delitem__(self, step_info: "WorkflowStepInfo") -> None:
-        """Remove a cached step result.
-
-        Args:
-            step_info: Metadata identifying the step to remove.
-
-        """
+    def __delitem__(self, key: ICacheKey[Any], /) -> None:
         raise NotImplementedError
 
-    def __contains__(self, step_info: "WorkflowStepInfo") -> bool:
-        """Check if a step result is cached.
-
-        Args:
-            step_info: Metadata identifying the step.
-
-        Returns:
-            True if the step result is cached, False otherwise.
-
-        """
+    def __contains__(self, key: ICacheKey[Any], /) -> bool:
         raise NotImplementedError
 
 
@@ -136,21 +84,21 @@ class EmptyWorkflowCache(WorkflowCache):
 
     Examples:
         >>> cache = EmptyWorkflowCache()
-        >>> cache[step_info] = result  # Does nothing
-        >>> step_info in cache  # Always returns False
+        >>> cache[key] = result  # Does nothing
+        >>> key in cache  # Always returns False
 
     """
 
-    def __getitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]") -> _T:
-        raise KeyError(step_info)
+    def __getitem__(self, key: ICacheKey[_T], /) -> _T:
+        raise KeyError(key)
 
-    def __setitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]", value: _T) -> None:
+    def __setitem__(self, key: ICacheKey[_T], value: _T, /) -> None:
         pass
 
-    def __delitem__(self, step_info: "WorkflowStepInfo") -> None:
+    def __delitem__(self, key: ICacheKey[Any], /) -> None:
         pass
 
-    def __contains__(self, step_info: "WorkflowStepInfo") -> bool:
+    def __contains__(self, key: ICacheKey[Any], /) -> bool:
         return False
 
 
@@ -164,9 +112,9 @@ class MemoryWorkflowCache(WorkflowCache):
 
     Examples:
         >>> cache = MemoryWorkflowCache()
-        >>> cache[step_info] = result
-        >>> if step_info in cache:
-        ...     result = cache[step_info]
+        >>> cache[key] = result
+        >>> if key in cache:
+        ...     result = cache[key]
         >>> print(len(cache))  # Number of cached steps
 
     Note:
@@ -184,24 +132,24 @@ class MemoryWorkflowCache(WorkflowCache):
             return iter(self._dataset)
 
     def __init__(self) -> None:
-        self._cache: dict["WorkflowStepInfo", Any] = {}
+        self._cache: dict[str, Any] = {}
 
-    def __getitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]") -> _T:
-        value = self._cache[step_info]
+    def __getitem__(self, key: ICacheKey[_T], /) -> _T:
+        value = self._cache[key.fingerprint]
         if isinstance(value, self._IteratorWrapper):
             return cast(_T, iter(value))
         return cast(_T, restore_stream(value))
 
-    def __setitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]", value: _T) -> None:
+    def __setitem__(self, key: ICacheKey[_T], value: _T, /) -> None:
         if isinstance(value, Iterator):
             value = cast(_T, self._IteratorWrapper(value))
-        self._cache[step_info] = value
+        self._cache[key.fingerprint] = value
 
-    def __delitem__(self, step_info: "WorkflowStepInfo") -> None:
-        del self._cache[step_info]
+    def __delitem__(self, key: ICacheKey[Any], /) -> None:
+        del self._cache[key.fingerprint]
 
-    def __contains__(self, step_info: "WorkflowStepInfo") -> bool:
-        return step_info in self._cache
+    def __contains__(self, key: ICacheKey[Any], /) -> bool:
+        return key.fingerprint in self._cache
 
     def __len__(self) -> int:
         return len(self._cache)
@@ -220,10 +168,10 @@ class FilesystemWorkflowCache(WorkflowCache):
 
     Examples:
         >>> cache = FilesystemWorkflowCache(".formed/cache")
-        >>> cache[step_info] = result  # Writes to .formed/cache/v2/<fingerprint>/
-        >>> if step_info in cache:
-        ...     result = cache[step_info]  # Reads from disk
-        >>> del cache[step_info]  # Removes cached result
+        >>> cache[key] = result  # Writes to .formed/cache/v2/<fingerprint>/
+        >>> if key in cache:
+        ...     result = cache[key]  # Reads from disk
+        >>> del cache[key]  # Removes cached result
 
     Note:
         - Results persist across process restarts
@@ -240,47 +188,58 @@ class FilesystemWorkflowCache(WorkflowCache):
         self._directory = Path(directory) / "v2"
         self._directory.mkdir(parents=True, exist_ok=True)
 
-    def get_step_cache_dir(self, step_info: "WorkflowStepInfo") -> Path:
-        if not step_info.fingerprint.isalnum():
+    def get_step_cache_dir(self, step_info: ICacheKey[Any]) -> Path:
+        return self.get_cache_dir(step_info)
+
+    def get_cache_dir(self, key: ICacheKey[Any], /) -> Path:
+        if not key.fingerprint.isalnum():
             raise ValueError("Invalid cache fingerprint")
-        return self._directory / step_info.fingerprint
+        return self._directory / key.fingerprint
 
-    def _get_step_cache_lock(self, step_info: "WorkflowStepInfo") -> BaseFileLock:
-        return FileLock(str(self.get_step_cache_dir(step_info).with_suffix(".lock")))
+    def _get_cache_lock(self, key: ICacheKey[Any], /) -> BaseFileLock:
+        return FileLock(str(self.get_cache_dir(key).with_suffix(".lock")))
 
-    def __getitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]") -> _T:
-        with self._get_step_cache_lock(step_info):
-            directory = self.get_step_cache_dir(step_info)
+    def __getitem__(self, key: ICacheKey[_T], /) -> _T:
+        with self._get_cache_lock(key):
+            directory = self.get_cache_dir(key)
             if not directory.is_dir():
-                raise KeyError(step_info)
-            return cast(_T, restore_stream(step_info.format.read(directory)))
+                raise KeyError(key)
+            return cast(_T, restore_stream(key.format.read(directory)))
 
-    def __setitem__(self, step_info: "WorkflowStepInfo[WorkflowStep[_T]]", value: _T) -> None:
-        target = self.get_step_cache_dir(step_info)
-        # Keep staging on the same filesystem. Formats may write multiple
-        # files or consume a generator that raises after yielding some rows.
+    def __setitem__(self, key: ICacheKey[_T], value: _T, /) -> None:
+        target = self.get_cache_dir(key)
+        # Run the format outside the lock. A lazy producer can itself read
+        # the cache or dispatch callbacks while its output is being written.
         with tempfile.TemporaryDirectory(dir=self._directory) as tmp:
             staged = Path(tmp) / "new"
             staged.mkdir()
-            step_info.format.write(value, staged)
-            with self._get_step_cache_lock(step_info):
-                previous = Path(tmp) / "previous"
-                if target.exists():
-                    target.rename(previous)
-                try:
-                    staged.rename(target)
-                except BaseException:
-                    if previous.exists():
-                        previous.rename(target)
-                    raise
+            key.format.write(value, staged)
+            with self._get_cache_lock(key):
+                # Alternate slots so a crash before publication always leaves
+                # the current revision reachable at its original path.
+                first, second = target.with_suffix(".0"), target.with_suffix(".1")
+                current = target.readlink() if target.is_symlink() else None
+                new, old = (second, first) if current == Path(first.name) else (first, second)
+                if new.exists():
+                    shutil.rmtree(new)
+                staged.rename(new)
+                link = Path(tmp) / "current"
+                link.symlink_to(new.name, target_is_directory=True)
+                link.replace(target)
+                if old.exists():
+                    old.rename(Path(tmp) / "previous")
 
-    def __delitem__(self, step_info: "WorkflowStepInfo") -> None:
-        with self._get_step_cache_lock(step_info):
-            directory = self.get_step_cache_dir(step_info)
-            if not directory.is_dir():
-                raise KeyError(step_info)
-            shutil.rmtree(directory)
+    def __delitem__(self, key: ICacheKey[Any], /) -> None:
+        with self._get_cache_lock(key):
+            target = self.get_cache_dir(key)
+            if not target.is_dir():
+                raise KeyError(key)
+            target.unlink()
+            for suffix in (".0", ".1"):
+                directory = target.with_suffix(suffix)
+                if directory.exists():
+                    shutil.rmtree(directory)
 
-    def __contains__(self, step_info: "WorkflowStepInfo") -> bool:
-        with self._get_step_cache_lock(step_info):
-            return self.get_step_cache_dir(step_info).is_dir()
+    def __contains__(self, key: ICacheKey[Any], /) -> bool:
+        with self._get_cache_lock(key):
+            return self.get_cache_dir(key).is_dir()

@@ -19,39 +19,41 @@ The example includes two classification tasks:
 - Early stopping and comprehensive evaluation metrics
 - Balanced loss weighting by label distribution
 
+To tune the toy classifiers, follow the [Optuna example](#hyperparameter-tuning-with-optuna).
+It runs real Torch and Flax training, resumes each search in a separate
+process and checks the trial history against MLflow child runs.
+
 ## Quick Start
 
 ### Prerequisites
 
-Install formed with required dependencies:
+From the repository root, install the dependencies for this example.
+All commands load the same [formed.yml](formed.yml), which imports both
+model backends, Transformers, MLflow and Optuna, including for ordinary training.
 
 ```bash
-# For PyTorch backend
-uv sync --extra torch --extra transformers --extra datasets --extra mlflow
-
-# For Flax backend (in addition to above)
-uv sync --extra flax --extra torch --extra transformers --extra datasets --extra mlflow
+uv sync --extra flax --extra torch --extra transformers --extra mlflow --extra optuna
 ```
 
 ### Run Toy Example (PyTorch)
 
 ```bash
 cd examples/text_classification
-uv run formed workflow run configs/toy_torch.jsonnet --execution-id toy-torch-exp
+uv run --no-sync python -m formed workflow run configs/toy_torch.jsonnet --execution-id toy-torch-exp
 ```
 
 ### Run Toy Example (Flax)
 
 ```bash
 cd examples/text_classification
-uv run formed workflow run configs/toy_flax.jsonnet --execution-id toy-flax-exp
+uv run --no-sync python -m formed workflow run configs/toy_flax.jsonnet --execution-id toy-flax-exp
 ```
 
 ### Run Emotion Classification with Pre-trained Model
 
 ```bash
 cd examples/text_classification
-uv run formed workflow run configs/finetuning_torch.jsonnet --execution-id emotion-bert
+uv run --no-sync python -m formed workflow run configs/finetuning_torch.jsonnet --execution-id emotion-bert
 ```
 
 ### View MLflow Results
@@ -60,7 +62,7 @@ The example uses MLflow for experiment tracking. After running, you can view res
 
 ```bash
 cd examples/text_classification
-uv run mlflow ui
+uv run --no-sync mlflow ui
 ```
 
 Then open http://localhost:5000 in your browser.
@@ -95,9 +97,128 @@ Fine-tuning BERT-base-uncased on emotion classification:
 - Mixed precision training (bfloat16)
 - Per-label metrics for detailed evaluation
 
+## Hyperparameter tuning with Optuna
+
+Run the same search on either of the toy sort-detection models. Each trial
+trains an LSTM for up to three epochs on 256 generated examples. The objective
+is the loss on 64 validation examples after training. The search never loads
+the test split.
+
+### Set up
+
+Install the [prerequisites](#prerequisites), then run the following from
+the repository root. The toy tasks need no dataset download or running
+MLflow server.
+
+```bash
+cd examples/text_classification
+export MLFLOW_TRACKING_URI="sqlite:///$PWD/mlflow.db"
+```
+
+Run the remaining commands from `examples/text_classification`. Keep the
+same tracking URI, database and `mlruns/` directory when resuming.
+
+Each experiment keeps its search definition (`search.jsonnet`) and trial
+workflow (`workflow.jsonnet`) together in [configs/optuna_torch/](configs/optuna_torch/)
+or [configs/optuna_flax/](configs/optuna_flax/). Both import shared definitions
+from the parent `configs/` directory.
+
+### Run two trials, then add two more
+
+Choose either backend or run both. The first invocation completes two
+trials to establish a baseline for the median pruner. The second invocation
+restores the same session and adds two trials. Each command prints a JSON
+summary with cumulative counts and the best trial's parameters, loss and
+execution ID.
+
+#### Torch
+
+```bash
+uv run --no-sync python -m formed optuna optimize configs/optuna_torch/search.jsonnet --session-id torch-sort --n-trials 2
+uv run --no-sync python -m formed optuna optimize configs/optuna_torch/search.jsonnet --session-id torch-sort --resume --n-trials 2
+uv run --no-sync python -m textclf.check_optuna torch torch-sort
+```
+
+#### Flax
+
+```bash
+uv run --no-sync python -m formed optuna optimize configs/optuna_flax/search.jsonnet --session-id flax-sort --n-trials 2
+uv run --no-sync python -m formed optuna optimize configs/optuna_flax/search.jsonnet --session-id flax-sort --resume --n-trials 2
+uv run --no-sync python -m textclf.check_optuna flax flax-sort
+```
+
+### Verify the search
+
+After resuming, expect `n_trials` to increase from 2 to 4. Run
+[`textclf.check_optuna`](textclf/check_optuna.py) after either invocation to compare the execution
+IDs in `optuna.db` with the MLflow child runs, check the trial count and
+best execution in `summary.json`, and print each trial's `val/loss` history.
+The first two execution IDs should stay the same.
+
+Each epoch takes eight training batches. A complete trial normally reports
+at steps 8, 16 and 24. A pruned trial retains the value that triggered
+the interruption and skips the final `validation` step. Pruning depends
+on observed losses. If all four trials complete, repeat the resume command
+to sample more configurations.
+
+To inspect the same runs in the MLflow UI, start the server from this
+directory and open the URL it prints.
+
+```bash
+uv run --no-sync mlflow ui --backend-store-uri "$MLFLOW_TRACKING_URI"
+```
+
+In the `Default` experiment, expand the session run.
+Open its Artifacts tab and find `cache/<fingerprint>/<revision>/`. The tag
+`formed.workflow.cache.<fingerprint>` gives the latest revision. Open
+`summary.json` to see the CLI summary and copy `best_trial.execution_id`
+to locate the best child run. Download `optuna.db` for the full trial
+history. The separate `mlflow.db` tracks all runs in this experiment.
+
+| Run | What to check |
+| --- | --- |
+| `torch-sort` or `flax-sort` | One parent across both invocations, search settings under `annotations.optuna.*`, `completed_trials`, `pruned_trials`, `best_trial` and `best_value` |
+| Execution ID | One child per trial. Check `annotations.optuna.trial.number` against the checkpoint. A completed trial has `validation/loss`. A pruned execution is marked `KILLED`. |
+| `model` | Sampled dropout and learning rate under Parameters, training curves and the intermediate `val/loss` used for pruning |
+| `validation` | Final `loss` and `accuracy` for a completed trial |
+
+Compare `annotations.optuna.params.learning_rate` and
+`annotations.optuna.params.dropout` across Torch and Flax execution runs,
+including pruned trials. The graph parameters show how Jsonnet passed the
+learning rate to each optimizer as `steps.model.trainer.engine.optimizer.lr`
+for Torch and `steps.model.trainer.engine.optimizer.learning_rate` for Flax.
+
+### Change the search
+
+[The shared search](configs/optuna_search.libsonnet) samples dropout and a log-scaled
+learning rate. The [Torch](configs/optuna_torch/workflow.jsonnet) and
+[Flax](configs/optuna_flax/workflow.jsonnet) workflows read `std.extVar('params')` and
+configure Adam in PyTorch and Optax respectively. The
+[shared workflow](configs/optuna_workflow.libsonnet) reuses the toy model definitions and
+selects the validation split for both intermediate and final evaluation.
+It leaves early stopping to Optuna.
+
+You can resume with a different Optuna version if it supports the saved
+SQLite schema and search settings. If Optuna rejects the schema, the command
+stops and preserves the checkpoint. The sampler and pruner are rebuilt
+from the search definition and use the trial history in SQLite.
+Use `--checkpoint-interval N` for longer searches to reduce full database
+uploads. The default saves every trial. With a longer interval, interruption
+can leave completed MLflow runs outside the last saved checkpoint.
+
+The example omits a sampler seed because a fixed seed can cause the random
+sampler to repeat earlier suggestions when it restarts.
+
+Use a new session ID after changing the search or model. Increment the
+search definition's `version` when editing imported Jsonnet files or Python
+code, since the workflow fingerprint covers only the entry file. A missing
+checkpoint starts a fresh study. A cached training step reuses its model
+without replaying intermediate metrics, so use a fresh MLflow experiment
+if you want to repeat the full pruning demonstration from scratch.
+
 ## Workflow Structure
 
-All configurations follow a similar workflow structure:
+The training and evaluation workflows share the following structure.
 
 1. **Dataset Steps**: Generate or load train/validation/test datasets
 2. **Datamodule**: Configure data preprocessing and transformations
@@ -305,12 +426,14 @@ workflow:
     log_execution_metrics: true
 ```
 
-This automatically logs:
+Both trainers use `workflow.use_reporter()` to report training and validation
+metrics. MLflow records these values and completed epochs on the model step
+run. The Torch example in `configs/toy_torch.jsonnet` also enables
+`{ type: 'gradient_norm' }`. Remove that entry to skip the extra computation.
 
-- Training/validation metrics at each step
-- Model checkpoints and best state
-- Execution metadata (git commit, packages, etc.)
-- Step configurations and outputs
+The trainer needs no MLflow callback. Keep `type: mlflow` on the organizer.
+With `log_execution_metrics` enabled, the execution run also shows the
+final evaluation metrics.
 
 ## Troubleshooting
 
@@ -346,7 +469,7 @@ Make sure you're in the correct directory:
 
 ```bash
 cd examples/text_classification
-uv run mlflow ui
+uv run --no-sync mlflow ui
 ```
 
 The MLflow tracking data is stored in `mlruns/` and `mlflow.db` in the example directory.

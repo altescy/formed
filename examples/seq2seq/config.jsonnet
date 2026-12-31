@@ -150,7 +150,6 @@ local sequenceSampler = {
         logging_strategy: 'epoch',
         callbacks: [
           { type: 'evaluation', evaluator: evaluator },
-          { type: 'mlflow' },
         ],
       },
       train_dataset: ref('train_dataset'),

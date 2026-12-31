@@ -9,5 +9,6 @@ required_modules:
   - formed.integrations.flax
   - formed.integrations.ml
   - formed.integrations.mlflow
+  - formed.integrations.optuna
   - formed.integrations.torch
   - formed.integrations.transformers
