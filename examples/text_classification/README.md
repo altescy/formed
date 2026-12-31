@@ -118,10 +118,14 @@ export MLFLOW_TRACKING_URI="sqlite:///$PWD/mlflow.db"
 Run the remaining commands from `examples/text_classification`. Keep the
 same tracking URI, database and `mlruns/` directory when resuming.
 
-Each experiment keeps its search definition (`search.jsonnet`) and trial
-workflow (`workflow.jsonnet`) together in [configs/optuna_torch/](configs/optuna_torch/)
-or [configs/optuna_flax/](configs/optuna_flax/). Both import shared definitions
-from the parent `configs/` directory.
+Start with `search.jsonnet` to see what Optuna samples, scores and prunes.
+Open the adjacent `workflow.jsonnet` to see how each trial trains and
+evaluates the model. Each workflow reuses its toy model and data setup.
+
+| Experiment | Search | Trial workflow | Toy definitions |
+| --- | --- | --- | --- |
+| Torch | [search.jsonnet](configs/optuna_torch/search.jsonnet) | [workflow.jsonnet](configs/optuna_torch/workflow.jsonnet) | [toy_torch.jsonnet](configs/toy_torch.jsonnet) |
+| Flax | [search.jsonnet](configs/optuna_flax/search.jsonnet) | [workflow.jsonnet](configs/optuna_flax/workflow.jsonnet) | [toy_flax.jsonnet](configs/toy_flax.jsonnet) |
 
 ### Run two trials, then add two more
 
@@ -190,13 +194,17 @@ for Torch and `steps.model.trainer.engine.optimizer.learning_rate` for Flax.
 
 ### Change the search
 
-[The shared search](configs/optuna_search.libsonnet) samples dropout and a log-scaled
-learning rate. The [Torch](configs/optuna_torch/workflow.jsonnet) and
-[Flax](configs/optuna_flax/workflow.jsonnet) workflows read `std.extVar('params')` and
-configure Adam in PyTorch and Optax respectively. The
-[shared workflow](configs/optuna_workflow.libsonnet) reuses the toy model definitions and
-selects the validation split for both intermediate and final evaluation.
-It leaves early stopping to Optuna.
+Each experiment defines its own search space, sampler, objective and pruner.
+For example, to cap the Torch learning rate at 0.01, set
+`search_space.learning_rate.high` to `0.01` in
+[optuna_torch/search.jsonnet](configs/optuna_torch/search.jsonnet).
+The Flax experiment keeps its original range.
+
+Each `workflow.jsonnet` reads the sampled values from `std.extVar('params')`.
+The `model` step applies `params.dropout` to the classifier and
+`params.learning_rate` to Adam. Optuna uses the intermediate `val/loss`
+reports to decide whether to prune. For a completed trial, the objective
+is the `loss` returned by the final `validation` step.
 
 You can resume with a different Optuna version if it supports the saved
 SQLite schema and search settings. If Optuna rejects the schema, the command

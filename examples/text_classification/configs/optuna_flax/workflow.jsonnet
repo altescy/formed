@@ -1,5 +1,42 @@
-local workflow = import '../optuna_workflow.libsonnet';
-local base = import '../toy_flax.jsonnet';
+local toy = (import '../toy_flax.jsonnet').steps;
 local params = std.parseJson(std.extVar('params'));
+local ref(name) = { type: 'ref', ref: name };
 
-workflow(base, params.dropout, { type: 'optax:adam', learning_rate: params.learning_rate })
+{
+  steps: {
+    train_dataset: toy.train_dataset { num_examples: 256 },
+    val_dataset: toy.val_dataset { num_examples: 64 },
+    datamodule: toy.datamodule,
+
+    model: {
+      type: 'flax::train',
+      model: toy.model.model { dropout: params.dropout },
+      train_dataset: ref('train_dataset'),
+      val_dataset: ref('val_dataset'),
+      trainer: {
+        train_dataloader: toy.model.trainer.train_dataloader,
+        val_dataloader: toy.model.trainer.val_dataloader,
+        engine: {
+          type: 'default',
+          optimizer: { type: 'optax:adam', learning_rate: params.learning_rate },
+        },
+        max_epochs: 3,
+        logging_strategy: 'epoch',
+        logging_interval: 1,
+        logging_first_step: false,
+        eval_strategy: 'epoch',
+        // Report val/loss each epoch so Optuna can prune the trial.
+        callbacks: [{ type: 'evaluation', evaluator: toy.test_metrics.evaluator }],
+      },
+    },
+
+    // Score the trained model on the validation split, keeping the test split unseen.
+    validation: {
+      type: 'flax::evaluate',
+      model: ref('model'),
+      dataset: ref('val_dataset'),
+      evaluator: toy.test_metrics.evaluator,
+      dataloader: toy.test_metrics.dataloader,
+    },
+  },
+}
