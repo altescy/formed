@@ -25,6 +25,7 @@ from formed.integrations.ml import (
 from formed.integrations.ml.types import (  # noqa: F401
     AnalyzedText,
     AsBatch,
+    AsConverter,
     AsInstance,
     AsModelInput,
     Batch,
@@ -107,6 +108,56 @@ def test_nested_data_modules_compose_as_transforms() -> None:
     assert inputs.group.item.value is batch.group.item.value
     assert batch.group.item.id == ["a"]
     assert dm.model_inputs(dm.batch([{}])).group is None
+
+
+def test_model_inputs_preserve_nested_type_arguments() -> None:
+    IdT = TypeVar("IdT", default=str)
+
+    class Item(
+        DataModule[
+            DataModuleModeT,
+            dict,
+            "Item[AsInstance, IdT]",
+            "Item[AsBatch, IdT]",
+            "Item[AsModelInput, IdT]",
+        ],
+        Generic[DataModuleModeT, IdT],
+    ):
+        id: MetadataTransform[dict, IdT]
+        value: ScalarTransform
+
+    class Source(MetadataTransform[dict, str]):
+        pass
+
+    class Pair(DataModule[DataModuleModeT, dict, "Pair[AsInstance]", "Pair[AsBatch]", "Pair[AsModelInput]"]):
+        left: Item[AsConverter, int]
+        right: Param[Item[AsConverter, str]]
+        other: Extra[Item[AsConverter, int]] = Extra.default()
+        source: Param[Source]
+
+    dm = Pair(
+        left=Item(id=MetadataTransform(), value=ScalarTransform()),
+        right=Item(id=MetadataTransform(), value=ScalarTransform()),
+        other=Item(id=MetadataTransform(), value=ScalarTransform()),
+        source=Source(),
+    )
+    left = {"id": 1, "value": 2}
+    right = {"id": "x", "value": 3}
+    batch = dm.batch([{"left": left, "right": right, "other": left, "source": "train"}])
+    assert_type(batch.left.id, Sequence[int])
+    assert_type(batch.right.id, Sequence[str])
+    assert_type(batch.source, Sequence[str])
+    inputs = dm.model_inputs(batch)
+    assert_type(inputs, Pair[AsModelInput])
+    assert_type(inputs.left, Item[AsModelInput, int])
+    assert_type(inputs.right, Item[AsModelInput, str])
+    assert_type(inputs.other, Item[AsModelInput, int] | None)
+    assert_type(inputs.right.id, None)
+    assert_type(inputs.source, None)
+    assert inputs.other is not None
+    assert inputs.left.id is inputs.right.id is inputs.other.id is inputs.source is None
+    assert inputs.right.value is batch.right.value
+    assert batch.left.id == [1] and batch.right.id == ["x"] and batch.source == ["train"]
 
 
 def test_model_inputs_respect_concrete_transform_with_an_abstract_annotation() -> None:

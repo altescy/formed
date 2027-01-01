@@ -67,13 +67,14 @@ from ..types import (
     InstanceT_co,
 )
 
+if typing.TYPE_CHECKING:
+    from .basic import MetadataTransform
+
 logger = getLogger(__name__)
 
 
-# A forward reference keeps Python 3.13 from treating the default as
-# an extra free type variable when a subclass specializes the batch type.
-_ModelInputT_co = TypeVar("_ModelInputT_co", covariant=True, default="BatchT_co")
-_FieldInputT = TypeVar("_FieldInputT")
+# Infer the nested module's model input independently of the enclosing module's _ModelInputT.
+_FieldInputT = TypeVar("_FieldInputT", bound="DataModule[AsModelInput]")
 _S = TypeVar("_S", default=Any)
 _T = TypeVar("_T", default=Any)
 _T_co = TypeVar("_T_co", covariant=True)
@@ -325,7 +326,14 @@ class Extra(Generic[_BaseTransformT_co]):
 
     @overload
     def __get__(
-        self: "Extra[_Transform[Any, Any, Any, Any, _FieldInputT]]",
+        self: "Extra[MetadataTransform]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> None: ...
+
+    @overload
+    def __get__(
+        self: "Extra[DataModule[Any, Any, Any, Any, _FieldInputT]]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> _FieldInputT | None: ...
@@ -457,7 +465,14 @@ class Param(Generic[_T_co]):
 
     @overload
     def __get__(
-        self: "Param[_Transform[Any, Any, Any, Any, _FieldInputT]]",
+        self: "Param[MetadataTransform]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> None: ...
+
+    @overload
+    def __get__(
+        self: "Param[DataModule[Any, Any, Any, Any, _FieldInputT]]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> _FieldInputT: ...
@@ -650,7 +665,14 @@ class BaseTransform(
     # annotations. Other concrete transforms keep their batch type.
     @overload
     def __get__(
-        self: "_Transform[Any, Any, Any, Any, _FieldInputT]",
+        self: "MetadataTransform",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> None: ...
+
+    @overload
+    def __get__(
+        self: "DataModule[Any, Any, Any, Any, _FieldInputT]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> _FieldInputT: ...
@@ -817,13 +839,6 @@ class BaseTransform(
         pass
 
 
-class _Transform(
-    BaseTransform[_S, _T, InstanceT_co, BatchT_co],
-    Generic[_S, _T, InstanceT_co, BatchT_co, _ModelInputT_co],
-):
-    """Bind the model input type of built-in transforms without extending the public signature."""
-
-
 #
 # DataModule
 #
@@ -843,7 +858,7 @@ _UNAVAILABLE = _Unavailable()
 
 
 class DataModule(
-    _Transform[_T, _T, _InstanceT, _BatchT, _ModelInputT],
+    BaseTransform[_T, _T, _InstanceT, _BatchT],
     Generic[_DataModuleModeT_co, _T, _InstanceT, _BatchT, _ModelInputT],
 ):
     """Composable container for multiple data transformations with mode-based behavior.

@@ -55,7 +55,7 @@ from ..types import (  # noqa: F401
     IDSequenceBatch,
     IIDSequenceBatch,
 )
-from .base import BaseTransform, DataModule, Extra, Param, _Transform
+from .base import BaseTransform, DataModule, Extra, Param
 from .basic import TensorSequenceTransform, TensorTransform
 
 logger = getLogger(__name__)
@@ -66,7 +66,7 @@ _S = TypeVar("_S", default=Any)
 
 @BaseTransform.register("tokens")
 class TokenSequenceIndexer(
-    _Transform[_S, Sequence[str], Sequence[str], IDSequenceBatch],
+    BaseTransform[_S, Sequence[str], Sequence[str], IDSequenceBatch],
     Generic[_S],
 ):
     """Convert token sequences to integer indices with vocabulary building and filtering.
