@@ -85,6 +85,7 @@ _BaseTransformT_co = TypeVar("_BaseTransformT_co", bound="BaseTransform", covari
 
 
 _DATACLASS_REGISTRY: Final = set[type]()
+_DATAMODULE_STATE_FIELDS: Final = {"__mode__", "_batch_size", "_static_fields"}
 
 
 @cache
@@ -98,9 +99,14 @@ def _field_types(cls: type) -> dict[str, Any]:
 
 
 def _has_marker(annotation: Any, marker: type) -> bool:
+    if typing.get_origin(annotation) is typing.Annotated:
+        annotation = typing.get_args(annotation)[0]
     if isinstance(annotation, str):
         # Even when Extra[LocalTransform] cannot be resolved, the outer marker is known.
-        return annotation.strip("'\"").partition("[")[0].split(".")[-1] == marker.__name__
+        outer, _, inner = annotation.strip("'\"").partition("[")
+        if outer.rsplit(".", 1)[-1] == "Annotated":
+            outer = inner.partition("[")[0]
+        return outer.rsplit(".", 1)[-1] == marker.__name__
     if typing.get_origin(annotation) in (Union, UnionType):
         return marker in typing.get_args(annotation)
     return annotation is marker
@@ -145,6 +151,57 @@ def _resize_metadata_batch(batch: "DataModule[Any]", size: int | None) -> "DataM
     return resized
 
 
+def _register_datamodule(cls: type, fields: Sequence[dataclasses.Field]) -> None:
+    import jax
+
+    # Keep mode, size and the converter's static field selection in the auxiliary data.
+    keys = {}
+    for field in fields:
+        if field.name in _DATAMODULE_STATE_FIELDS:
+            continue
+        keys[field.name] = jax.tree_util.GetAttrKey(field.name)
+        if not _has_marker(field.type, Param):
+            field_class = _find_dataclass_field(field.type)
+            if field_class is not None:
+                register_dataclass(field_class)
+
+    def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], _ConverterRef | tuple[Any, ...]]:
+        if obj.__mode__ in (None, DataModuleMode.AS_CONVERTER):
+            # Fitted transforms contain host-only state, including init=False fields.
+            return [], _ConverterRef(obj)
+        static = obj._static_fields
+        children = [(key, getattr(obj, name)) for name, key in keys.items() if name not in static]
+        values = tuple((name, getattr(obj, name)) for name in keys if name in static)
+        return children, (obj.__mode__, obj._batch_size, values)
+
+    def unflatten(aux: _ConverterRef | tuple[Any, ...], children: Iterable[Any]) -> Any:
+        if isinstance(aux, _ConverterRef):
+            return aux.converter
+        mode, size, values = aux
+        static = dict(values)
+        names = (name for name in keys if name not in static)
+        data = dict(zip(names, children, strict=True))
+        if mode in (DataModuleMode.AS_BATCH, DataModuleMode.AS_MODEL_INPUT):
+            # A slice or a mapped device can change the leading dimension.
+            shapes = [x.shape for x in jax.tree_util.tree_leaves(data) if hasattr(x, "shape")]
+            if shapes:
+                sizes = {shape[0] for shape in shapes if shape}
+                size = sizes.pop() if len(sizes) == 1 else None
+                # A nested batch containing only metadata has no local
+                # shape, so its own unflatten retained the pre-slice size.
+                for name, child in data.items():
+                    if (
+                        isinstance(child, DataModule)
+                        and child.__mode__ == mode
+                        and child._batch_size != size
+                        and not any(hasattr(x, "shape") for x in jax.tree_util.tree_leaves(child))
+                    ):
+                        data[name] = _resize_metadata_batch(child, size)
+        return cls(__mode__=mode, _batch_size=size, _static_fields=tuple(static), **data, **static)
+
+    jax.tree_util.register_pytree_with_keys(cls, flatten_with_keys, unflatten)
+
+
 def register_dataclass(cls: _TypeT) -> _TypeT:
     """Register a dataclass with JAX pytree if JAX is available.
 
@@ -185,54 +242,7 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
 
         fields = [field for field in dataclasses.fields(cls) if field.init]
         if getattr(cls, "__is_datamodule__", False):
-            for field in fields:
-                if _has_marker(field.type, Param):
-                    continue
-                field_class = _find_dataclass_field(field.type)
-                if field_class is not None:
-                    register_dataclass(field_class)
-
-            # Mode and size are init=False. A transform's concrete class can also
-            # differ from its annotation, so the converter determines static fields.
-            keys = {field.name: jax.tree_util.GetAttrKey(field.name) for field in fields}
-
-            def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], _ConverterRef | tuple[Any, ...]]:
-                if obj.__mode__ in (None, DataModuleMode.AS_CONVERTER):
-                    # Fitted transforms contain host-only state, including init=False fields.
-                    return [], _ConverterRef(obj)
-                static = obj._static_fields
-                children = [(key, getattr(obj, name)) for name, key in keys.items() if name not in static]
-                values = tuple((name, getattr(obj, name)) for name in keys if name in static)
-                return children, (obj.__mode__, obj._batch_size, values)
-
-            def unflatten(aux: _ConverterRef | tuple[Any, ...], children: Iterable[Any]) -> Any:
-                if isinstance(aux, _ConverterRef):
-                    return aux.converter
-                mode, size, values = aux
-                static = dict(values)
-                names = (name for name in keys if name not in static)
-                data = dict(zip(names, children, strict=True))
-                if mode in (DataModuleMode.AS_BATCH, DataModuleMode.AS_MODEL_INPUT):
-                    # A slice or a mapped device can change the leading dimension.
-                    shapes = [x.shape for x in jax.tree_util.tree_leaves(data) if hasattr(x, "shape")]
-                    if shapes:
-                        sizes = {shape[0] for shape in shapes if shape}
-                        size = sizes.pop() if len(sizes) == 1 else None
-                        # A nested batch containing only metadata has no local
-                        # shape, so its own unflatten retained the pre-slice size.
-                        for name, child in data.items():
-                            if (
-                                isinstance(child, DataModule)
-                                and child.__mode__ == mode
-                                and child._batch_size != size
-                                and not any(hasattr(x, "shape") for x in jax.tree_util.tree_leaves(child))
-                            ):
-                                data[name] = _resize_metadata_batch(child, size)
-                obj = cls(**data, **static)
-                obj._set_data_mode(mode, tuple(static), size)
-                return obj
-
-            jax.tree_util.register_pytree_with_keys(cls, flatten_with_keys, unflatten)
+            _register_datamodule(cls, fields)
             return cls
 
         static_fields = [
@@ -872,13 +882,16 @@ class DataModule(
 
     __is_datamodule__: ClassVar[Literal[True]] = True
 
-    _static_fields: tuple[str, ...] = dataclasses.field(default=(), init=False, repr=False, compare=False)
-    _batch_size: int | None = dataclasses.field(
-        default=None, init=False, repr=False, compare=False, metadata={JAX_STATIC_FIELD: True}
-    )
-    __mode__: _DataModuleModeT_co | None = dataclasses.field(
-        default=None, init=False, repr=False, compare=False, metadata={JAX_STATIC_FIELD: True}
-    )
+    # dataclasses.replace must carry this state through __init__ before __post_init__.
+    # Only the converter's fields belong in the typed constructor.
+    if typing.TYPE_CHECKING:
+        _static_fields: tuple[str, ...] = dataclasses.field(init=False)
+        _batch_size: int | None = dataclasses.field(init=False)
+        __mode__: _DataModuleModeT_co | None = dataclasses.field(init=False)
+    else:
+        _static_fields: tuple[str, ...] = dataclasses.field(default=(), repr=False, compare=False)
+        _batch_size: int | None = dataclasses.field(default=None, repr=False, compare=False)
+        __mode__: _DataModuleModeT_co | None = dataclasses.field(default=None, repr=False, compare=False)
 
     @classmethod
     @cache
@@ -893,9 +906,13 @@ class DataModule(
         return {f.name: f for f in dataclasses.fields(cls) if _has_marker(types[f.name], Extra)}
 
     def __post_init__(self) -> None:
-        if self.__mode__ not in (None, DataModuleMode.AS_CONVERTER):
-            return
         params = self.__get_param_fields__()
+        if self.__mode__ not in (None, DataModuleMode.AS_CONVERTER):
+            self.accessor = None
+            for name in params:
+                setattr(self, name, None)
+            return
+
         static_fields: list[str] = []
         for field in dataclasses.fields(self):
             if field.name in params:
@@ -906,19 +923,6 @@ class DataModule(
             if field.init and (field.metadata.get(JAX_STATIC_FIELD) or getattr(type(value), "__is_static__", False)):
                 static_fields.append(field.name)
         self._static_fields = tuple(static_fields)
-
-    def _set_data_mode(
-        self: "DataModule[Any]",
-        mode: AsInstance | AsBatch | AsModelInput,
-        static_fields: tuple[str, ...],
-        batch_size: int | None = None,
-    ) -> None:
-        # Clear parameters on the new object so this also covers init=False fields.
-        for name in self.__get_param_fields__():
-            setattr(self, name, None)
-        self.__mode__ = mode
-        self._static_fields = static_fields
-        self._batch_size = batch_size
 
     @property
     def __field_transforms__(self) -> Mapping[str, BaseTransform]:
@@ -995,8 +999,7 @@ class DataModule(
         for name, transform in self.__field_transforms__.items():
             fields[name] = transform(obj)
 
-        instance = dataclasses.replace(self, **fields)
-        instance._set_data_mode(DataModuleMode.AS_INSTANCE, self._static_fields)
+        instance = dataclasses.replace(self, __mode__=DataModuleMode.AS_INSTANCE, **fields)
         return cast(_InstanceT, instance)
 
     def batch(self: "DataModule[AsConverter]", instances: Sequence[_T | _InstanceT]) -> _BatchT:
@@ -1051,8 +1054,7 @@ class DataModule(
                     )
             fields[name] = transform.batch(values)
 
-        batch = dataclasses.replace(self, **fields)
-        batch._set_data_mode(DataModuleMode.AS_BATCH, self._static_fields, len(instances))
+        batch = dataclasses.replace(self, __mode__=DataModuleMode.AS_BATCH, _batch_size=len(instances), **fields)
         return cast(_BatchT, batch)
 
     def __call__(self, data: _T | _InstanceT, /) -> _InstanceT | None:
@@ -1095,8 +1097,7 @@ class DataModule(
             elif isinstance(transform, DataModule) and value is not None:
                 updates[name] = transform.model_inputs(value)
 
-        inputs = dataclasses.replace(batch, **updates)
-        inputs._set_data_mode(DataModuleMode.AS_MODEL_INPUT, batch._static_fields, batch._batch_size)
+        inputs = dataclasses.replace(batch, __mode__=DataModuleMode.AS_MODEL_INPUT, **updates)
         return cast(_ModelInputT, inputs)
 
     def __len__(self: "DataModule[AsBatch | AsModelInput]") -> int:

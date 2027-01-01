@@ -1,7 +1,7 @@
 import dataclasses
 import string
 from collections.abc import Sequence
-from typing import Any, Generic, Optional, Union, assert_type
+from typing import Annotated, Any, Generic, Optional, Union, assert_type
 
 import numpy
 import pytest
@@ -243,13 +243,90 @@ def test_deferred_annotations_and_inherited_markers() -> None:
 
     class Sample(Parent):
         tag: "Extra[LocalId]" = Extra.default()
-        scale: "Param[int]" = Param.default(2)
+        scale: "Annotated[Param[int], 'scale']" = Param.default(2)
 
     dm = Sample(value=ScalarTransform(), tag=LocalId())
     assert dm.batch([{"value": 1}]).tag is None
     batch = dm.batch([{"value": 1, "tag": "a"}])
     assert batch.tag == ["a"] and dm.model_inputs(batch).tag is None
     assert dm.scale == 2 and batch.scale is None
+
+
+def test_annotated_markers_preserve_mode_types() -> None:
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
+        name: Annotated[Param[str], "configuration"]
+        tag: Annotated[Extra[MetadataTransform[dict, str]], "optional id"] = Extra.default()
+
+    dm = Sample(name="train", tag=MetadataTransform())
+    instance = dm.instance({})
+    batch = dm.batch([instance])
+    inputs = dm.model_inputs(batch)
+    assert_type(dm.name, str)
+    assert_type(instance.name, None)
+    assert_type(batch.name, None)
+    assert_type(inputs.name, None)
+    assert_type(batch.tag, Sequence[str] | None)
+    assert dm.name == "train"
+    assert instance.name is batch.name is inputs.name is None
+    assert batch.tag is None
+    assert dm.batch([{"tag": "a"}]).tag == ["a"]
+
+
+def test_data_mode_is_set_before_post_init_and_survives_replace() -> None:
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
+        scale: Param[int] = Param.default(2)
+        value: ScalarTransform
+
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            if self.__mode__ is None:
+                assert self.scale == 2
+                assert isinstance(self.value, ScalarTransform)
+            else:
+                assert self.scale is None
+
+    dm = Sample(value=ScalarTransform())
+    instance = dataclasses.replace(dm.instance({"value": 3}))
+    batch = dataclasses.replace(dm.batch([instance]))
+    inputs = dataclasses.replace(dm.model_inputs(batch))
+    assert_type(instance, Sample[AsInstance])
+    assert_type(batch, Sample[AsBatch])
+    assert_type(inputs, Sample[AsModelInput])
+    assert instance.__mode__ == DataModuleMode.AS_INSTANCE
+    assert batch.__mode__ == DataModuleMode.AS_BATCH
+    assert inputs.__mode__ == DataModuleMode.AS_MODEL_INPUT
+    assert len(batch) == len(inputs) == 1
+
+
+@pytest.mark.parametrize("accessor", ["payload", lambda row: row["payload"]])
+def test_nested_accessor_stays_on_converter(accessor) -> None:
+    jax = pytest.importorskip("jax")
+
+    class Item(DataModule):
+        value: ScalarTransform
+        id: MetadataTransform
+
+    class Sample(DataModule):
+        item: Item
+
+    dm = Sample(item=Item(accessor=accessor, value=ScalarTransform(), id=MetadataTransform()))
+    traces = []
+
+    @jax.jit
+    def step(inputs):
+        traces.append(True)
+        return inputs.item.value * 2
+
+    for value in (1, 2):
+        instance = dm.instance({"payload": {"value": value, "id": str(value)}})
+        batch = dataclasses.replace(dm.batch([instance]))
+        inputs = dataclasses.replace(dm.model_inputs(batch))
+        assert dm.item.accessor is accessor
+        assert instance.item.accessor is batch.item.accessor is inputs.item.accessor is None
+        assert jax.jit(lambda x: x)(batch).item.id == [str(value)]
+        assert inputs.item.id is None
+        numpy.testing.assert_array_equal(step(inputs), [2 * value])
+    assert traces == [True]
 
 
 def test_jax_excludes_converter_parameters() -> None:
