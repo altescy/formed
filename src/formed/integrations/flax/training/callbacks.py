@@ -9,14 +9,12 @@ Key Components:
     - FlaxTrainingCallback: Base class for all callbacks
     - EvaluationCallback: Computes metrics using custom evaluators
     - EarlyStoppingCallback: Stops training based on metric improvements
-    - MlflowCallback: Logs metrics to MLflow
 
 Features:
     - Hook points at training/epoch/batch start and end
     - Metric computation and logging
     - Model checkpointing
     - Early stopping with patience
-    - MLflow integration
     - Extensible for custom callbacks
 
 Examples:
@@ -24,7 +22,6 @@ Examples:
     ...     FlaxTrainer,
     ...     EarlyStoppingCallback,
     ...     EvaluationCallback,
-    ...     MlflowCallback
     ... )
     >>>
     >>> trainer = FlaxTrainer(
@@ -33,7 +30,6 @@ Examples:
     ...     callbacks=[
     ...         EvaluationCallback(my_evaluator),
     ...         EarlyStoppingCallback(patience=5, metric="-train/loss"),
-    ...         MlflowCallback()
     ...     ]
     ... )
 
@@ -67,16 +63,14 @@ class FlaxTrainingCallback(Registrable):
     during training. Subclasses can override any hook method to implement
     custom behavior such as logging, checkpointing, or early stopping.
 
-    Hook execution order:
-        1. on_training_start - once at the beginning
-        2. on_epoch_start - at the start of each epoch
-        3. on_batch_start - before each training batch
-        4. on_batch_end - after each training batch
-        5. on_eval_start - before evaluation (returns evaluator)
-        6. on_eval_end - after evaluation with computed metrics
-        7. on_log - when metrics are logged
-        8. on_epoch_end - at the end of each epoch
-        9. on_training_end - once at the end (can modify final state)
+    The trainer calls `on_training_start` in registration order. Each successful
+    start guarantees one `on_training_cleanup` call in reverse order, including
+    on interruption or failure. If start fails, the callback must release any
+    resources it acquired before raising.
+
+    `on_training_end` runs in registration order after normal completion or
+    early stopping. Each callback receives the state returned by the previous
+    callback. An exception stops this chain and triggers cleanup.
 
     Examples:
         >>> @FlaxTrainingCallback.register("my_callback")
@@ -101,6 +95,10 @@ class FlaxTrainingCallback(Registrable):
         state: TrainState,
     ) -> TrainState:
         return state
+
+    def on_training_cleanup(self) -> None:
+        """Release resources owned by this callback without changing the training result."""
+        pass
 
     def on_epoch_start(
         self,
@@ -209,8 +207,9 @@ class EvaluationCallback(FlaxTrainingCallback, Generic[ModelInputT, ModelOutputT
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> IEvaluator[ModelInputT, ModelOutputT]:
-        self._evaluator.reset()
-        return self._evaluator
+        evaluator = self._evaluator.clone()
+        evaluator.reset()
+        return evaluator
 
 
 @FlaxTrainingCallback.register("early_stopping")
@@ -218,8 +217,9 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
     """Callback for early stopping based on metric improvements.
 
     This callback monitors a specified metric and stops training if it
-    doesn't improve for a given number of evaluations (patience). The
-    best model is automatically saved and restored at the end of training.
+    doesn't improve for a given number of evaluations (patience). It restores
+    the best checkpoint on normal completion or early stopping. Cleanup removes
+    the temporary checkpoint even if training or restoration fails.
 
     Args:
         patience: Number of evaluations without improvement before stopping.
@@ -234,8 +234,7 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
         >>> callback = EarlyStoppingCallback(patience=3, metric="+val/accuracy")
 
     Note:
-        The best state is kept in a temporary directory for the duration
-        of this training run and restored at the end.
+        Cleanup closes the Orbax checkpoint manager before removing its directory.
 
     """
 
@@ -248,14 +247,6 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
         self._best_step: int | None = None
         self._directory: tempfile.TemporaryDirectory[str] | None = None
         self._checkpointer: orbax.checkpoint.CheckpointManager | None = None
-
-    def _close_checkpoint(self) -> None:
-        if self._checkpointer is not None:
-            self._checkpointer.close()
-            self._checkpointer = None
-        if self._directory is not None:
-            self._directory.cleanup()
-            self._directory = None
 
     def _create_checkpointer(self) -> orbax.checkpoint.CheckpointManager:
         try:
@@ -275,8 +266,6 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> None:
-        if self._directory is not None:
-            self._close_checkpoint()
         self._monitor.reset()
         self._best_step = None
 
@@ -308,79 +297,21 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
         logger = use_step_logger(__name__)
         if self._best_step is not None and self._checkpointer is not None:
             logger.info("Restoring best state from early stopping checkpoint.")
-            try:
-                self._checkpointer.wait_until_finished()
-                state = cast(TrainState, self._checkpointer.restore(self._best_step, items=state))
-            finally:
-                self._close_checkpoint()
+            self._checkpointer.wait_until_finished()
+            state = cast(TrainState, self._checkpointer.restore(self._best_step, items=state))
         else:
             logger.warning(
                 "No checkpoint saved for %s. Check the metric name and evaluation interval.", self._monitor.name
             )
         return state
 
-
-@FlaxTrainingCallback.register("mlflow")
-class MlflowCallback(FlaxTrainingCallback):
-    """Callback for logging metrics to MLflow.
-
-    This callback automatically logs training and validation metrics to
-    MLflow when used within a workflow step that has MLflow tracking enabled.
-
-    Examples:
-        >>> from formed.integrations.flax import FlaxTrainer, MlflowCallback
-        >>>
-        >>> trainer = FlaxTrainer(
-        ...     train_dataloader=train_loader,
-        ...     val_dataloader=val_loader,
-        ...     callbacks=[MlflowCallback()]
-        ... )
-
-    Note:
-        Requires the formed mlflow integration and must be used within
-        a workflow step with MLflow tracking configured.
-
-    """
-
-    def __init__(self) -> None:
-        from formed.integrations.mlflow.workflow import MlflowLogger
-
-        self._mlflow_logger: MlflowLogger | None = None
-
-    def on_training_start(
-        self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
-        model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
-        state: TrainState,
-    ) -> None:
-        from formed.integrations.mlflow.workflow import use_mlflow_logger
-        from formed.workflow import use_step_logger
-
-        logger = use_step_logger(__name__)
-
-        self._mlflow_logger = use_mlflow_logger()
-        if self._mlflow_logger is None:
-            logger.warning("MlflowLogger not found. Skipping logging.")
-
-    def on_log(
-        self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
-        model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
-        state: TrainState,
-        metrics: Mapping[str, float],
-        prefix: str = "",
-    ) -> None:
-        metrics = {prefix + key: value for key, value in metrics.items()}
-        if self._mlflow_logger is not None:
-            for key, value in metrics.items():
-                self._mlflow_logger.log_metric(key, value, step=int(state.step))
-
-    def on_epoch_end(
-        self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
-        model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
-        state: TrainState,
-        epoch: int,
-    ) -> None:
-        if self._mlflow_logger is not None:
-            self._mlflow_logger.log_metric("epoch", epoch, step=int(state.step))
+    def on_training_cleanup(self) -> None:
+        checkpointer, self._checkpointer = self._checkpointer, None
+        directory, self._directory = self._directory, None
+        self._best_step = None
+        try:
+            if checkpointer is not None:
+                checkpointer.close()
+        finally:
+            if directory is not None:
+                directory.cleanup()

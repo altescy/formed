@@ -8,7 +8,6 @@ from .training import (
     FlaxTrainer,
     FlaxTrainingCallback,
     FlaxTrainingEngine,
-    MlflowCallback,
     StopEarly,
     TrainState,
 )
@@ -19,7 +18,6 @@ __all__ = [
     "EarlyStoppingCallback",
     "EvaluationCallback",
     "FlaxTrainingCallback",
-    "MlflowCallback",
     # distributors
     "BaseDistributor",
     "DataParallelDistributor",

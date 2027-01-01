@@ -32,6 +32,7 @@ import json
 import os
 from collections.abc import Iterable, Mapping
 from os import PathLike
+from pathlib import Path
 from typing import Any, ClassVar, Optional, TypeVar, Union, cast
 
 from colt.builder import ColtBuilder
@@ -111,9 +112,17 @@ def load_jsonnet(
     filename: Union[str, PathLike],
     ext_vars: Optional[Mapping[str, Any]] = None,
     overrides: Optional[str] = None,
+    *,
+    source: str | None = None,
 ) -> Any:
+    """Evaluate a file or its captured source, resolving imports relative to the file."""
     ext_vars = {**_environment_variables(), **(ext_vars or {})}
-    output = json.loads(evaluate_file(str(filename), ext_vars=ext_vars))
+    if source is None:
+        output = json.loads(evaluate_file(str(filename), ext_vars=ext_vars))
+    else:
+        output = json.loads(
+            evaluate_snippet(str(filename), source, jpathdir=[str(Path(filename).parent)], ext_vars=ext_vars)
+        )
     if overrides:
         output = _with_overrides(output, _parse_overrides(overrides, ext_vars=ext_vars))
     return output

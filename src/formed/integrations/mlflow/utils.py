@@ -8,6 +8,7 @@ from os import PathLike
 from pathlib import Path
 from typing import Optional, Union
 from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import mlflow
 import mlflow.artifacts
@@ -39,6 +40,7 @@ MlflowParams = dict[str, MlflowParamValue]
 
 
 class WorkflowRunType(str, Enum):
+    SESSION = "session"
     STEP = "step"
     EXECUTION = "execution"
 
@@ -119,19 +121,31 @@ class MlflowTag(str, Enum):
 
     # Custom tags
     MLFACTORY_RUN_TYPE = "formed.workflow.run_type"
+    SESSION_ID = "formed.workflow.session.id"
+    SESSION_INSTANCE = "formed.workflow.session.instance"
+    SESSION_STATE = "formed.workflow.session.state"
     MLFACTORY_STEP_FINGERPRINT = "formed.workflow.step.fingerprint"
     MLFACTORY_STEP_CACHE_STATUS = "formed.workflow.step.cache_status"
 
 
 def flatten_params(d: Mapping[str, JsonValue]) -> MlflowParams:
-    result = {}
-    for key, value in d.items():
-        if isinstance(value, (list, tuple)):
-            value = {str(i): v for i, v in enumerate(value)}
+    """Flatten JSON leaves to dotted names, rejecting ambiguous paths."""
+    result: MlflowParams = {}
+
+    def visit(key: str, value: JsonValue) -> None:
         if isinstance(value, dict):
-            result.update({f"{key}.{k}": v for k, v in flatten_params(value).items()})
+            for name, item in value.items():
+                visit(f"{key}.{name}", item)
+        elif isinstance(value, (list, tuple)):
+            for index, item in enumerate(value):
+                visit(f"{key}.{index}", item)
         else:
+            if key in result:
+                raise ValueError(f"Duplicate MLflow parameter name after flattening: {key!r}")
             result[key] = value
+
+    for key, value in d.items():
+        visit(key, value)
     return result
 
 
@@ -142,6 +156,9 @@ def build_filter_string(
     additional_filters: Optional[str] = None,
 ) -> str:
     conditions: list[str] = []
+    if run_type is None and execution_info is not None:
+        # A session or step may have the same display name as an execution.
+        run_type = WorkflowRunType.EXECUTION
     if run_type is not None:
         conditions.append(f"tags.{MlflowTag.MLFACTORY_RUN_TYPE.value} = '{run_type.value}'")
     if step_info is not None:
@@ -158,18 +175,23 @@ def build_filter_string(
 def is_mlflow_using_local_artifact_storage(
     mlflow_run: Union[str, MlflowRun],
 ) -> bool:
-    mlflow_run_id = mlflow_run.info.run_id if isinstance(mlflow_run, MlflowRun) else mlflow_run
-    mlflow_artifact_uri = urlparse(artifact_utils.get_artifact_uri(run_id=mlflow_run_id))  # type: ignore[no-untyped-call]
-    return bool(mlflow_artifact_uri.scheme == "file")
+    return get_mlflow_local_artifact_storage_path(mlflow_run) is not None
 
 
 def get_mlflow_local_artifact_storage_path(
     mlflow_run: Union[str, MlflowRun],
 ) -> Optional[Path]:
-    mlflow_run_id = mlflow_run.info.run_id if isinstance(mlflow_run, MlflowRun) else mlflow_run
-    mlflow_artifact_uri = urlparse(artifact_utils.get_artifact_uri(run_id=mlflow_run_id))  # type: ignore[no-untyped-call]
-    if mlflow_artifact_uri.scheme == "file":
-        return Path(mlflow_artifact_uri.path)
+    if isinstance(mlflow_run, MlflowRun):
+        uri = mlflow_run.info.artifact_uri
+    else:
+        uri = artifact_utils.get_artifact_uri(run_id=mlflow_run)  # type: ignore[no-untyped-call]
+    if not isinstance(uri, str) or not uri:
+        return None
+    if Path(uri).is_absolute():
+        return Path(uri)
+    parsed = urlparse(uri)
+    if parsed.scheme == "file":
+        return Path(url2pathname(parsed.path))
     return None
 
 
@@ -211,11 +233,12 @@ def fetch_mlflow_runs(
     step_info: Optional[Union[str, WorkflowStepInfo]] = None,
     execution_info: Optional[Union[str, WorkflowExecutionInfo]] = None,
     with_children: bool = False,
+    additional_filters: str | None = None,
 ) -> Iterator[MlflowRun]:
     experiment = get_mlflow_experiment(experiment)
 
     page_token: Optional[str] = None
-    filter_string = build_filter_string(run_type, step_info, execution_info)
+    filter_string = build_filter_string(run_type, step_info, execution_info, additional_filters)
     while True:
         runs = client.search_runs(
             experiment_ids=[experiment.experiment_id],
@@ -278,7 +301,7 @@ def add_mlflow_run(
         custom_tags = get_step_custom_tags(step_or_execution_info)
     elif isinstance(step_or_execution_info, WorkflowExecutionInfo):
         assert step_or_execution_info.id is not None
-        run_name = step_or_execution_info.id
+        run_name = str(step_or_execution_info.id)
         params = get_execution_params(step_or_execution_info)
         tags = get_execution_tags(step_or_execution_info)
         custom_tags = get_execution_custom_tags(step_or_execution_info)
@@ -291,10 +314,14 @@ def add_mlflow_run(
     run = client.create_run(
         experiment_id=experiment.experiment_id,
         run_name=run_name,
-        tags=context_registry.resolve_tags({tag.value: value for tag, value in tags.items()} | custom_tags),
+        tags=context_registry.resolve_tags(custom_tags | {tag.value: value for tag, value in tags.items()}),
     )
-    for key, value in params.items():
-        client.log_param(run.info.run_id, key, value)
+    try:
+        for key, value in params.items():
+            client.log_param(run.info.run_id, key, value)
+    except BaseException:
+        client.set_terminated(run.info.run_id, status=MlflowRunStatus.FAILED.value)
+        raise
 
     return run
 
@@ -441,9 +468,16 @@ def get_step_params(step_info: WorkflowStepInfo) -> MlflowParams:
 
 
 def get_execution_params(execution_info: WorkflowExecutionInfo) -> MlflowParams:
-    config = execution_info.graph.json()
-    assert isinstance(config, dict)
-    return flatten_params(config)
+    params = flatten_params({"annotations": dict(execution_info.metadata.annotations)})
+    # Programmatically constructed graphs may have no original JSON document.
+    if hasattr(execution_info.graph, "__json_config__"):
+        config = execution_info.graph.json()
+        assert isinstance(config, dict)
+        for key, value in flatten_params(config).items():
+            if key in params:
+                raise ValueError(f"Graph and annotations share MLflow parameter name: {key!r}")
+            params[key] = value
+    return params
 
 
 def get_step_tags(step_info: WorkflowStepInfo) -> dict[MlflowTag, str]:
@@ -455,10 +489,13 @@ def get_step_tags(step_info: WorkflowStepInfo) -> dict[MlflowTag, str]:
 
 def get_execution_tags(execution_info: WorkflowExecutionInfo) -> dict[MlflowTag, str]:
     assert execution_info.id is not None
-    return {
-        MlflowTag.MLFLOW_RUN_NAME: execution_info.id,
+    tags = {
+        MlflowTag.MLFLOW_RUN_NAME: str(execution_info.id),
         MlflowTag.MLFACTORY_RUN_TYPE: WorkflowRunType.EXECUTION.value,
     }
+    if execution_info.session_id is not None:
+        tags[MlflowTag.SESSION_ID] = str(execution_info.session_id)
+    return tags
 
 
 def get_step_custom_tags(step_info: WorkflowStepInfo) -> dict[str, str]:

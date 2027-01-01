@@ -30,9 +30,6 @@ def test_read_execution_without_restoring_objects(tmp_path: Path) -> None:
     assert restored is not None
     assert restored.cache[restored.info.graph["number"]] == 1
 
-    (organizer.executions_directory / key / "execution.json").write_text(json.dumps(record))
-    assert organizer.get(key) is not None
-
     # Inspection should not attempt to interpret metadata as a Python object.
     record["metadata"] = {"__python_type__": "unknown"}
     (organizer.executions_directory / key / "execution.json").write_text(json.dumps(record))

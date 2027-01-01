@@ -1,5 +1,6 @@
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -16,7 +17,9 @@ from formed.integrations.torch import (
     SingleDeviceDistributor,
     StopEarly,
     TorchTrainer,
+    TorchTrainingCallback,
 )
+from formed.workflow import MemoryWorkflowOrganizer, Metrics, WorkflowCallback, WorkflowExecutionAborted, WorkflowReport
 
 
 class Scalar(BaseTorchModel[torch.Tensor, dict[str, torch.Tensor], None]):
@@ -28,7 +31,7 @@ class Scalar(BaseTorchModel[torch.Tensor, dict[str, torch.Tensor], None]):
         return {"loss": (self.weight - inputs).square().mean()}
 
 
-def setup_training(distributor: BaseDistributor):
+def setup_training(distributor: BaseDistributor, *callbacks: TorchTrainingCallback):
     engine = DefaultTorchTrainingEngine(
         optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
         gradient_accumulation_steps=2,
@@ -38,6 +41,7 @@ def setup_training(distributor: BaseDistributor):
         engine=engine,
         max_epochs=1,
         distributor=distributor,
+        callbacks=callbacks,
     )
     return trainer, engine
 
@@ -78,13 +82,92 @@ def test_restore_only_best_from_current_run(tmp_path: Path, monkeypatch: pytest.
     callback.on_eval_end(trainer, first, state, {"loss": 1.0}, "val/")
     first.weight.detach().zero_()
     callback.on_training_end(trainer, first, state)
+    callback.on_training_cleanup()
     assert first.weight.item() == 7.0
     second = Scalar(2.0)
     state = engine.create_state(trainer, second)
     callback.on_training_start(trainer, second, state)
     callback.on_eval_end(trainer, second, state, {"loss": 0.0}, "train/")
     callback.on_training_end(trainer, second, state)
+    callback.on_training_cleanup()
     assert second.weight.item() == 2.0
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (None, ["start1", "start2", "end1", "end2", "cleanup2", "cleanup1"]),
+        ("stop", ["start1", "start2", "end1", "end2", "cleanup2", "cleanup1"]),
+        ("start2", ["start1", "start2", "cleanup1"]),
+        ("end1", ["start1", "start2", "end1", "cleanup2", "cleanup1"]),
+        ("cleanup2", ["start1", "start2", "end1", "end2", "cleanup2", "cleanup1"]),
+    ],
+)
+def test_callback_lifecycle(failure: str | None, expected: list[str]) -> None:
+    events: list[str] = []
+
+    class Distributor(SingleDeviceDistributor):
+        def cleanup(self):
+            events.append("distributor")
+
+    class Callback(TorchTrainingCallback):
+        def __init__(self, name: str):
+            self.name = name
+
+        def record(self, event: str):
+            events.append(event + self.name)
+            if event + self.name == failure:
+                raise RuntimeError(failure)
+
+        def on_training_start(self, trainer: object, model: object, state) -> None:
+            self.record("start")
+
+        def on_batch_end(self, trainer: Any, model: Any, state, epoch, output) -> None:
+            if failure == "stop":
+                raise StopEarly()
+
+        def on_training_end(self, trainer: object, model: object, state):
+            self.record("end")
+            return state
+
+        def on_training_cleanup(self) -> None:
+            self.record("cleanup")
+
+    trainer, _ = setup_training(Distributor("cpu"), Callback("1"), Callback("2"))
+    if failure is None or failure == "stop":
+        state = trainer.train(Scalar(), [1.0, 1.0])
+        assert state.step == (1 if failure else 2)
+    else:
+        with pytest.raises(RuntimeError, match=failure):
+            trainer.train(Scalar(), [1.0, 1.0])
+    assert events == [*expected, "distributor"]
+
+
+@pytest.mark.parametrize("error", [WorkflowExecutionAborted(), KeyboardInterrupt(), ValueError("training failed")])
+def test_interruption_preserved_during_cleanup(error: BaseException) -> None:
+    early_stop = EarlyStoppingCallback()
+    paths: list[Path] = []
+
+    class Interrupt(TorchTrainingCallback):
+        def on_batch_end(self, trainer: Any, model: Any, state, epoch, output) -> None:
+            early_stop.on_eval_end(trainer, model, state, {"loss": 1.0}, "train/")
+            assert early_stop._checkpoint is not None
+            paths.append(Path(early_stop._checkpoint.name))
+            model.weight.detach().zero_()
+            raise error
+
+        def on_training_cleanup(self) -> None:
+            raise OSError("cleanup failed")
+
+    trainer, _ = setup_training(SingleDeviceDistributor("cpu"), early_stop, Interrupt())
+    model = Scalar(7.0)
+    with pytest.raises(type(error)) as caught:
+        trainer.train(model, [1.0])
+    assert caught.value is error
+    assert any("cleanup failed" in note for note in error.__notes__)
+    assert model.weight.item() == 0.0
+    assert early_stop._checkpoint is None
+    assert not paths[0].exists()
 
 
 def _check_ranks(rank: int, url: str) -> None:
@@ -108,6 +191,7 @@ def _check_ranks(rank: int, url: str) -> None:
         with pytest.raises(StopEarly):
             callback.on_eval_end(trainer, model, state, {"loss": 2.0 - 2 * rank}, "val/")
         callback.on_training_end(trainer, model, state)
+        callback.on_training_cleanup()
         assert model.weight.item() == 3.0
     finally:
         dist.destroy_process_group()
@@ -116,3 +200,53 @@ def _check_ranks(rank: int, url: str) -> None:
 @pytest.mark.skipif(not dist.is_gloo_available() or torch.cuda.is_available(), reason="CPU Gloo test")
 def test_early_stopping_keeps_ranks_in_sync(tmp_path: Path) -> None:
     spawn(_check_ranks, args=((tmp_path / "init").as_uri(),), nprocs=2)
+
+
+def _check_reporting_ranks(rank: int, url: str) -> None:
+    reports: list[Metrics] = []
+
+    class Abort(WorkflowCallback):
+        def on_report(self, report: WorkflowReport[object]) -> None:
+            if isinstance(report.value, Metrics):
+                reports.append(report.value)
+                raise WorkflowExecutionAborted("stop training")
+
+    dist.init_process_group("gloo", init_method=url, rank=rank, world_size=2, timeout=timedelta(seconds=20))
+    distributor = DistributedDataParallelDistributor(backend="gloo", rank=rank, world_size=2)
+    trainer, _ = setup_training(distributor)
+    with MemoryWorkflowOrganizer(callbacks=Abort()).session():
+        with pytest.raises(WorkflowExecutionAborted) as error:
+            trainer.train(Scalar(), [1.0, 2.0])
+    assert not dist.is_initialized()
+    if rank == 0:
+        assert str(error.value) == "stop training"
+        assert [(m.step, dict(m)) for m in reports] == [(1, {"learning_rate": 0.1})]
+    else:
+        assert reports == []
+
+
+@pytest.mark.skipif(not dist.is_gloo_available() or torch.cuda.is_available(), reason="CPU Gloo test")
+def test_reporting_interrupts_all_ranks(tmp_path: Path) -> None:
+    spawn(_check_reporting_ranks, args=((tmp_path / "report").as_uri(),), nprocs=2)
+
+
+def _check_worker_log_failure(rank: int, url: str) -> None:
+    class FailOnWorker(TorchTrainingCallback):
+        def on_log(self, *args: Any, **kwargs: Any) -> None:
+            if rank == 1:
+                raise ValueError("worker log failed")
+
+    dist.init_process_group("gloo", init_method=url, rank=rank, world_size=2, timeout=timedelta(seconds=20))
+    distributor = DistributedDataParallelDistributor(backend="gloo", rank=rank, world_size=2)
+    trainer, _ = setup_training(distributor, FailOnWorker())
+    expected, message = (
+        (ValueError, "worker log failed") if rank == 1 else (RuntimeError, "Reporting failed on another rank")
+    )
+    with pytest.raises(expected, match=message):
+        trainer.train(Scalar(), [1.0, 2.0])
+    assert not dist.is_initialized()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available() or torch.cuda.is_available(), reason="CPU Gloo test")
+def test_worker_log_failure_interrupts_all_ranks(tmp_path: Path) -> None:
+    spawn(_check_worker_log_failure, args=((tmp_path / "worker").as_uri(),), nprocs=2)

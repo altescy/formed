@@ -12,7 +12,6 @@ from os import PathLike
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
-    Annotated,
     Any,
     ClassVar,
     Generic,
@@ -47,7 +46,7 @@ _STEP_CONTEXT = contextvars.ContextVar[Optional["WorkflowStepContext"]]("_STEP_C
 
 
 @contextmanager
-def _set_step_context(context: "WorkflowStepContext"):
+def _set_step_context(context: "WorkflowStepContext | None"):
     """Keep a step context active for the complete execution of a step."""
     token = _STEP_CONTEXT.set(context)
     try:
@@ -58,21 +57,6 @@ def _set_step_context(context: "WorkflowStepContext"):
 
 class WorkflowStepArgFlag(str, Enum):
     IGNORE = "ignore"
-
-
-class WorkflowStepResultFlag(str, Enum):
-    METRICS = "metrics"
-
-    @classmethod
-    def get_flags(cls, step_or_annotation: Any) -> frozenset["WorkflowStepResultFlag"]:
-        if isinstance(step_or_annotation, WorkflowStepInfo):
-            step_or_annotation = step_or_annotation.step_class.get_output_type()
-        if isinstance(step_or_annotation, WorkflowStep):
-            step_or_annotation = step_or_annotation.get_output_type()
-        origin = typing.get_origin(step_or_annotation)
-        if origin is not Annotated:
-            return frozenset()
-        return frozenset(a for a in typing.get_args(step_or_annotation) if isinstance(a, WorkflowStepResultFlag))
 
 
 class WorkflowStepStatus(str, Enum):
@@ -89,6 +73,7 @@ class WorkflowStepState:
     status: WorkflowStepStatus = WorkflowStepStatus.PENDING
     started_at: Optional[datetime.datetime] = None
     finished_at: Optional[datetime.datetime] = None
+    cached: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -124,6 +109,8 @@ class WorkflowStep(Generic[OutputT], Registrable):
     @classmethod
     def get_output_type(cls, field: Optional[str] = None) -> type[OutputT]:
         return_annotation = cls.FUNCTION.__annotations__.get("return", Any)
+        if isinstance(return_annotation, str):
+            return_annotation = typing.get_type_hints(cls.FUNCTION, include_extras=True)["return"]
         if field is not None:
             return_annotation = typing.get_type_hints(return_annotation).get(field, Any)
         if getattr(return_annotation, "__parameters__", None):
@@ -252,8 +239,14 @@ class WorkflowStepInfo(Generic[WorkflowStepT]):
             )
         return self.step
 
+    # Keep the public properties compatible with ICacheKey. Pyright treats
+    # cached_property itself as a descriptor when checking the protocol.
+    @property
+    def format(self: "WorkflowStepInfo[WorkflowStep[T]]") -> Format[T]:
+        return self._format
+
     @cached_property
-    def format(self) -> Format:
+    def _format(self) -> Format:
         """Get the format. Works in both modes."""
         if isinstance(self.step, WorkflowStepArchive):
             return Format.by_name(self.step.format_identifier)()
@@ -305,8 +298,12 @@ class WorkflowStepInfo(Generic[WorkflowStepT]):
             return self.step.should_be_cached
         return self.cacheable is not False and self._has_stable_inputs
 
-    @cached_property
+    @property
     def fingerprint(self) -> str:
+        return self._fingerprint
+
+    @cached_property
+    def _fingerprint(self) -> str:
         """Get fingerprint. Works in both modes."""
         if isinstance(self.step, WorkflowStepArchive):
             return self.step.fingerprint
@@ -320,7 +317,7 @@ class WorkflowStepInfo(Generic[WorkflowStepT]):
             self.version,
             self.deterministic,
             self.cacheable,
-            self.format.identifier,
+            self._format.identifier,
             tuple(sorted(self.tags)),
         )
         config = self.step.config
@@ -373,7 +370,7 @@ class WorkflowStepInfo(Generic[WorkflowStepT]):
             name=self.name,
             step_type=step_type,
             fingerprint=self.fingerprint,
-            format_identifier=self.format.identifier,
+            format_identifier=self._format.identifier,
             version=self.version,
             source_hash=object_fingerprint(normalized_source) if normalized_source else "",
             config=dict(self.step.config) if isinstance(self.step.config, Mapping) else {},
@@ -448,7 +445,7 @@ class WorkflowStepInfo(Generic[WorkflowStepT]):
         return {
             "name": self.name,
             "version": self.version,
-            "format": self.format.identifier,
+            "format": self._format.identifier,
             "deterministic": self.deterministic,
             "cacheable": self.cacheable,
             "tags": list(self.tags),

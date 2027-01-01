@@ -20,6 +20,36 @@
 - [Utils](#formed.integrations.flax.utils)
 - [Workflow](#formed.integrations.flax.workflow)
 
+## Training metrics
+
+`FlaxTrainer` uses the callable returned by `workflow.use_reporter()` to report
+evaluator results after `on_log` and before `on_eval_end`. The default
+prefixes are `train/` and `val/`. The trainer reports `epoch` at
+the end of each completed epoch. All reports use `int(state.step)`.
+
+Remove `MlflowCallback` or `{ type: 'mlflow' }` from trainer callbacks.
+The MLflow workflow callback records these metrics on the training step
+run. [Optuna pruning](../../guides/integrations/optuna.md) can monitor the
+same reports.
+
+## Training callback lifecycle
+
+`FlaxTrainer.train()` starts callbacks in registration order. On normal
+completion or early stopping, `on_training_end` passes the final state through
+the callbacks in that same order. For example, `EarlyStoppingCallback` can
+restore the best checkpoint here. An interruption or failure skips the
+remaining finalization work.
+
+For each successful start, the trainer calls `on_training_cleanup(self)`
+once in reverse order, even if a later callback fails to start. A callback
+that fails during startup must release its own partially acquired resources.
+The early stopping callback closes the Orbax checkpoint manager before
+removing its temporary directory.
+
+Cleanup continues after a cleanup error. The trainer propagates the error
+if training succeeded. If training already failed or was interrupted, the
+trainer logs the cleanup error and preserves the original exception.
+
 ::: formed.integrations.flax.distributors
 ::: formed.integrations.flax.model
 ::: formed.integrations.flax.modules.embedders

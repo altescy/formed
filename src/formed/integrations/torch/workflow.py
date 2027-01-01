@@ -40,7 +40,7 @@ from typing_extensions import TypeVar
 
 from formed.common.ctxutils import closing
 from formed.common.rich import progress
-from formed.workflow import Format, WorkflowStepArgFlag, WorkflowStepResultFlag, step, use_step_logger
+from formed.workflow import Format, Metrics, WorkflowStepArgFlag, step, use_step_logger
 from formed.workflow.colt import COLT_BUILDER, COLT_TYPEKEY
 from formed.workflow.utils import WorkflowJSONDecoder, WorkflowJSONEncoder
 
@@ -160,7 +160,7 @@ def evaluate_torch_model(
     params: ModelParamsT | None = None,
     random_seed: int | None = None,
     device: Annotated[str | torch.device | None, WorkflowStepArgFlag.IGNORE] = None,
-) -> Annotated[dict[str, float], WorkflowStepResultFlag.METRICS]:
+) -> Metrics:
     """Evaluate a PyTorch model on a dataset using the provided evaluator.
 
     This workflow step evaluates a PyTorch model on the provided dataset,
@@ -177,7 +177,7 @@ def evaluate_torch_model(
         device: Optional device (e.g., `"cpu"`, `"cuda"`) to run evaluation on.
 
     Returns:
-        Dictionary of computed evaluation metrics.
+        A read-only mapping of computed evaluation metrics.
 
     Examples:
         >>> # Use in Python code
@@ -220,7 +220,7 @@ def evaluate_torch_model(
     metrics = evaluator.compute()
     logger.info("Evaluation metrics: %s", ", ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
 
-    return metrics
+    return Metrics(metrics)
 
 
 @step("torch::predict")

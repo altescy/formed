@@ -480,8 +480,8 @@ local evaluator = {
 
         // Callbacks
         callbacks: [
-          // Log metrics to MLflow
-          { type: 'mlflow' },
+          // Optional gradient norm at training logs
+          { type: 'gradient_norm' },
 
           // Compute evaluation metrics
           {
@@ -560,7 +560,8 @@ required_modules:
 
 - **MLflow organizer**: Automatically logs experiments and artifacts
 - **Required modules**: Import modules containing step definitions
-- **Execution metrics**: Track training progress in MLflow
+- The trainer reports progress to the model's step run automatically.
+  `log_execution_metrics` also records the final evaluation metrics on the execution run.
 
 ## Step 7: Run the Workflow
 

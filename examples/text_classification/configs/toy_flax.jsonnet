@@ -100,9 +100,6 @@ local evaluator = {
             patience: 5,
             metric: 'val/accuracy',
           },
-          {
-            type: 'mlflow',
-          },
         ],
       },
       train_dataset: ref('train_dataset'),

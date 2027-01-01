@@ -373,17 +373,31 @@ data position and RNG state.
 
 Callbacks provide hooks to execute custom logic at various points during training.
 
-**Hook execution order:**
+| Hook | When the trainer calls it |
+|---|---|
+| `on_training_start` | Once per call to `train()`, in registration order |
+| `on_epoch_start`, `on_epoch_end` | At epoch boundaries |
+| `on_batch_start`, `on_batch_end` | Around each training batch |
+| `on_eval_start` | When collecting evaluators for training or validation |
+| `on_log` | When logging computed metrics |
+| `on_eval_end` | After computing and logging metrics |
+| `on_training_end` | After normal completion or early stopping, in registration order |
+| `on_training_cleanup` | Once per successful start, in reverse registration order |
 
-1. `on_training_start` - Once at the beginning
-2. `on_epoch_start` - At the start of each epoch
-3. `on_batch_start` - Before each training batch
-4. `on_batch_end` - After each training batch
-5. `on_eval_start` - Before evaluation (returns evaluator)
-6. `on_eval_end` - After evaluation with computed metrics
-7. `on_log` - When metrics are logged
-8. `on_epoch_end` - At the end of each epoch
-9. `on_training_end` - Once at the end
+Use `on_training_end` to finalize the result. Each callback receives the
+`TrainState` returned by the previous callback. An interruption or training
+error skips this phase. If a callback fails during finalization, the trainer
+skips the remaining finalizers and proceeds to cleanup.
+
+Use `on_training_cleanup(self)` to release resources even when training fails.
+If a callback raises during its own startup, it must release any resources
+it acquired. The trainer still cleans up earlier callbacks. Under DDP, cleanup
+runs before the distributor shuts down. Avoid collectives in cleanup because
+other ranks may have exited already.
+
+The trainer attempts every registered cleanup. A cleanup error propagates
+after successful training. If training already raised an exception, the
+trainer logs the cleanup failure and re-raises the original exception.
 
 ### Built-in Callbacks
 
@@ -446,26 +460,42 @@ trainer = TorchTrainer(
   create a temporary checkpoint. If no checkpoint was saved, training ends with a
   warning and keeps the current state.
 
-#### MlflowCallback
+### Reporting training metrics
 
-Logs metrics to MLflow:
+`TorchTrainer` uses the callable returned by `workflow.use_reporter()` to send
+`Metrics` after `on_log` and before `on_eval_end`. The trainer uses the
+configured prefixes (by default `train/` and `val/`) for evaluator
+results. It also reports `learning_rate` at training logs when available and
+`epoch` after each completed epoch. The iteration is `int(state.step)`, which
+counts batches even when gradients accumulate across batches.
+
+The MLflow workflow callback records these values on the training step run.
+[Optuna pruning](optuna.md) can use the same reports. Remove `MlflowCallback`
+and `{ type: 'mlflow' }` from trainer callbacks when migrating. Keep your
+MLflow organizer or workflow callback in `formed.yml`. Use
+`use_mlflow_logger()` for MLflow-specific artifacts.
+
+#### GradientNormCallback
+
+Add `{ type: 'gradient_norm' }` to the trainer's callbacks to report
+`gradient_norm` alongside training logs. The Python equivalent is
 
 ```python
-from formed.integrations.torch import MlflowCallback
+from formed.integrations.torch import GradientNormCallback
 
-callback = MlflowCallback()
-
-trainer = TorchTrainer(
-    ...,
-    callbacks=[callback],
-)
+callbacks = [GradientNormCallback()]
 ```
 
-This callback automatically logs:
+The callback computes the L2 norm of the gradients present at logging time.
+They may be partially accumulated, scaled or clipped. Enable this callback
+only when needed because it scans model parameters. It skips missing
+gradients and runs outside a workflow. The callback checks the model's
+training mode, so validation is skipped even when both prefixes are empty.
 
-- Training and validation metrics
-- Model parameters and hyperparameters
-- System metrics (GPU usage, etc.)
+Under DDP, rank zero reports its local metrics. Training callbacks receive
+`on_log` on every rank. A reporting failure or interruption on any rank
+stops the other ranks before training continues.
+The evaluator is responsible for any cross-rank aggregation.
 
 ### Custom Callbacks
 
@@ -480,8 +510,8 @@ class MyCallback(TorchTrainingCallback):
         print(f"Completed epoch {epoch}")
         # Save checkpoint, log custom metrics, etc.
 
-    def on_eval_end(self, trainer, model, state, metrics):
-        print(f"Validation metrics: {metrics}")
+    def on_eval_end(self, trainer, model, state, metrics, prefix=""):
+        print(prefix, metrics)
 ```
 
 ## Distributed Training
@@ -622,7 +652,9 @@ Models are cached using `TorchModelFormat`:
 
 ### evaluate_torch_model
 
-The `torch::evaluate` workflow step evaluates a trained model:
+The `torch::evaluate` workflow step returns a read-only `workflow.Metrics`
+mapping. For example, if the evaluator computes `accuracy`, a downstream step
+can reference it as `evaluation.accuracy`.
 
 ```jsonnet
 {

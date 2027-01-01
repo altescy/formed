@@ -1,6 +1,6 @@
 import random
 from collections.abc import Sequence
-from typing import Annotated, Any, TypeVar
+from typing import Any, TypeVar
 
 import torch
 
@@ -106,7 +106,7 @@ def predict(
 def evaluate_generation(
     predictions: Sequence[dict[str, str]],
     metrics: Sequence[ml.MulticlassClassificationMetric[str]],
-) -> Annotated[dict[str, float], workflow.WorkflowStepResultFlag.METRICS]:
+) -> workflow.Metrics:
     metric_input = ml.ClassificationInput(
         predictions=[result["prediction"] for result in predictions],
         targets=[result["target"] for result in predictions],
@@ -116,4 +116,4 @@ def evaluate_generation(
         metric.reset()
         metric.update(metric_input)
         result.update(metric.compute())
-    return result
+    return workflow.Metrics(result)

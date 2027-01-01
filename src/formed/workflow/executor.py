@@ -39,24 +39,25 @@ import datetime
 import inspect
 from collections import Counter
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from enum import Enum
+from contextlib import ExitStack, contextmanager
 from importlib.metadata import version
 from itertools import tee
 from logging import getLogger
 from types import TracebackType
-from typing import Any, NewType, Optional, TypeVar, Union, cast
+from typing import Any, Optional, TypeVar, Union, cast
 
 from colt import Lazy, Registrable
 from colt.constructed import Constructed
 from typing_extensions import Self
 
 from formed.common.attributeutils import xgetattr
+from formed.common.ctxutils import cleanup_stack
 from formed.common.git import GitInfo, get_git_info
 from formed.common.pkgutils import PackageInfo, get_installed_packages
 from formed.types import JsonValue
 
 from .cache import EmptyWorkflowCache, WorkflowCache
-from .callback import EmptyWorkflowCallback, WorkflowCallback
+from .callback import EmptyWorkflowCallback, WorkflowCallback, _callback_scope
 from .graph import WorkflowGraph, WorkflowGraphArchive
 from .step import (
     WorkflowStep,
@@ -66,6 +67,10 @@ from .step import (
     WorkflowStepStatus,
     _set_step_context,
 )
+from .types import WorkflowExecutionID as WorkflowExecutionID
+from .types import WorkflowSessionID, _snapshot_annotations
+from .types import WorkflowExecutionAborted as WorkflowExecutionAborted
+from .types import WorkflowExecutionStatus as WorkflowExecutionStatus
 from .utils import (
     BufferedAsyncIteratorState,
     BufferedSyncIteratorState,
@@ -83,17 +88,6 @@ WorkflowExecutorT = TypeVar("WorkflowExecutorT", bound="WorkflowExecutor")
 _EXECUTION_CONTEXT = contextvars.ContextVar[Optional["WorkflowExecutionContext"]]("_EXECUTION_CONTEXT", default=None)
 
 
-WorkflowExecutionID = NewType("WorkflowExecutionID", str)
-
-
-class WorkflowExecutionStatus(str, Enum):
-    PENDING = "pending"
-    RUNNING = "running"
-    FAILURE = "failure"
-    CANCELED = "canceled"
-    COMPLETED = "completed"
-
-
 @dataclasses.dataclass
 class WorkflowExecutionState:
     execution_id: Optional[WorkflowExecutionID] = None
@@ -101,20 +95,42 @@ class WorkflowExecutionState:
     started_at: Optional[datetime.datetime] = None
     finished_at: Optional[datetime.datetime] = None
 
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> Self:
+        return cls(
+            execution_id=WorkflowExecutionID(data["execution_id"]) if data["execution_id"] is not None else None,
+            status=WorkflowExecutionStatus(data["status"]),
+            started_at=data["started_at"],
+            finished_at=data["finished_at"],
+        )
+
 
 @dataclasses.dataclass(frozen=True)
 class WorkflowExecutionMetadata:
+    """Execution provenance, tags and descriptive JSON annotations.
+
+    Pass a mapping of string keys to JSON values as `annotations` or omit it
+    for an empty dictionary. Annotations are copied at construction. They
+    do not configure steps or participate in their cache keys.
+    """
+
     version: str = version("formed")
     git: Optional[GitInfo] = dataclasses.field(default_factory=get_git_info)
     environment: Mapping[str, str] = dataclasses.field(default_factory=dict)
     required_modules: Sequence[str] = dataclasses.field(default_factory=list)
     dependent_packages: Sequence[PackageInfo] = dataclasses.field(default_factory=get_installed_packages)
     tags: Sequence[str] = dataclasses.field(default_factory=tuple)
+    annotations: Mapping[str, JsonValue] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        # Normalize tags to a tuple for hashability and consistency
-        if not isinstance(self.tags, tuple):
-            object.__setattr__(self, "tags", tuple(self.tags))
+        object.__setattr__(self, "tags", tuple(self.tags))
+        object.__setattr__(self, "annotations", _snapshot_annotations(self.annotations))
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> Self:
+        # Annotations are plain JSON. Keys such as "type" and "__python_type__"
+        # must not trigger configuration building or Python object restoration.
+        return cls(**{k: v if k == "annotations" else from_jsonvalue(v) for k, v in data.items()})
 
 
 @dataclasses.dataclass
@@ -123,20 +139,18 @@ class WorkflowExecutionInfo:
 
     id: Optional[WorkflowExecutionID] = None
     metadata: WorkflowExecutionMetadata = dataclasses.field(default_factory=WorkflowExecutionMetadata)
+    session_id: WorkflowSessionID | None = None
 
     def json(self) -> dict[str, JsonValue]:
-        """Convert to JSON-serializable dict.
-
-        Returns a dict that may contain types requiring `WorkflowJSONEncoder`
-        for proper serialization (e.g., datetime, git info).
+        """Archive the graph and execution metadata as JSON.
 
         Examples:
-            >>> data = execution_info.to_json_dict()
-            >>> json.dump(data, file, cls=WorkflowJSONEncoder)
+            >>> json.dump(execution_info.json(), file)
         """
         return {
             "format_version": "2.0",
-            "id": self.id or "",
+            "id": str(self.id) if self.id is not None else "",
+            "session_id": str(self.session_id) if self.session_id is not None else None,
             "graph": self.graph.to_archive().json(),
             "metadata": as_jsonvalue(self.metadata),
         }
@@ -148,8 +162,7 @@ class WorkflowExecutionInfo:
         Validates format version and reconstructs all fields.
 
         Examples:
-            >>> data = json.load(file, cls=WorkflowJSONDecoder)
-            >>> execution_info = WorkflowExecutionInfo.from_json_dict(data)
+            >>> execution_info = WorkflowExecutionInfo.from_json(json.load(file))
         """
 
         if data.get("format_version") != "2.0":
@@ -157,14 +170,18 @@ class WorkflowExecutionInfo:
 
         execution_id = WorkflowExecutionID(cast(str, data["id"])) if data["id"] else None
         graph = WorkflowGraph.from_archive(WorkflowGraphArchive.from_json(cast(dict[str, JsonValue], data["graph"])))
-        metadata: WorkflowExecutionMetadata = from_jsonvalue(data["metadata"])
-
+        metadata = data["metadata"]
+        if isinstance(metadata, dict):
+            fields = metadata["__python_value__"]
+            assert isinstance(fields, dict)
+            metadata = WorkflowExecutionMetadata.from_json(fields)
         assert isinstance(metadata, WorkflowExecutionMetadata)
 
         return cls(
             graph=graph,
             id=execution_id,
             metadata=metadata,
+            session_id=WorkflowSessionID(cast(str, data["session_id"])) if data.get("session_id") is not None else None,
         )
 
 
@@ -198,20 +215,98 @@ class WorkflowExecutor(Registrable):
         pass
 
 
-def _iterate_in_step(iterator: Iterator[T], context: WorkflowStepContext) -> Iterator[T]:
-    """Run the producer in its own step context, outside the consumer's yield."""
+@contextmanager
+def _execution_lifecycle(context: WorkflowExecutionContext) -> Iterator[None]:
+    def finish(error: BaseException | None) -> None:
+        context.state = dataclasses.replace(
+            context.state,
+            execution_id=context.info.id,
+            status=WorkflowExecutionStatus.from_error(error),
+            finished_at=datetime.datetime.now(),
+        )
+
+    token = _EXECUTION_CONTEXT.set(context)
     try:
-        while True:
-            with _set_step_context(context):
-                try:
-                    item = next(iterator)
-                except StopIteration:
-                    return
-            yield item
+        with (
+            _set_step_context(None),
+            _callback_scope(
+                context.callback,
+                lambda cb: cb.on_execution_start(context),
+                lambda cb: cb.on_execution_end(context),
+                finish,
+            ),
+        ):
+            context.state = dataclasses.replace(context.state, execution_id=context.info.id)
+            yield
     finally:
-        with _set_step_context(context):
-            if close := getattr(iterator, "close", None):
-                close()
+        _EXECUTION_CONTEXT.reset(token)
+
+
+@dataclasses.dataclass
+class _StepRun:
+    context: WorkflowStepContext
+    result: Any = None
+
+
+@contextmanager
+def _step_lifecycle(
+    execution: WorkflowExecutionContext, info: WorkflowStepInfo, *, cached: bool = False
+) -> Iterator[_StepRun]:
+    state = WorkflowStepState(
+        fingerprint=info.fingerprint,
+        status=WorkflowStepStatus.RUNNING,
+        started_at=datetime.datetime.now(),
+        cached=cached,
+    )
+    run = _StepRun(WorkflowStepContext(info, state))
+
+    def finish(error: BaseException | None) -> None:
+        status = WorkflowStepStatus(WorkflowExecutionStatus.from_error(error).value)
+        final = dataclasses.replace(state, status=status, finished_at=datetime.datetime.now())
+        run.context = WorkflowStepContext(info, final, run.result)
+
+    def end(callback: WorkflowCallback) -> None:
+        with _set_step_context(run.context):
+            callback.on_step_end(run.context, execution)
+
+    with (
+        _set_step_context(run.context),
+        _callback_scope(execution.callback, lambda cb: cb.on_step_start(run.context, execution), end, finish),
+    ):
+        yield run
+
+
+def _read_cached_step(execution: WorkflowExecutionContext, info: WorkflowStepInfo, resolved: set[str]) -> Any:
+    # A step may be referenced repeatedly, including via different fields.
+    # Reopen the cache for each consumer without replaying the lifecycle.
+    if info.fingerprint in resolved:
+        return restore_stream(execution.cache[info])
+    logger.info("Cached value found for step %s", info.name)
+    with _step_lifecycle(execution, info, cached=True) as run:
+        run.result = restore_stream(execution.cache[info])
+    resolved.add(info.fingerprint)
+    return run.result
+
+
+def _lazy_stream(iterator: Iterator[T], context: contextvars.Context, lifetime: ExitStack) -> Iterator[T]:
+    """Resume and finish the producer in the context that opened its callbacks."""
+
+    def advance() -> T:
+        try:
+            return next(iterator)
+        except StopIteration:
+            lifetime.close()
+            raise
+        except BaseException:
+            with lifetime:
+                raise
+
+    while True:
+        try:
+            item = context.run(advance)
+        except StopIteration:
+            return
+        yield item
 
 
 @WorkflowExecutor.register("default")
@@ -251,12 +346,7 @@ class DefaultWorkflowExecutor(WorkflowExecutor):
         )
         execution_context = WorkflowExecutionContext(execution_info, execution_state, cache, callback)
 
-        callback.on_execution_start(execution_context)
-
-        # NOTE: execution info can be updated by the callback
-        execution_state = dataclasses.replace(execution_state, execution_id=execution_info.id)
-        execution_context = dataclasses.replace(execution_context, state=execution_state)
-
+        resolved: set[str] = set()
         temporary_cache: dict[WorkflowStepInfo, Any] = {}
         consumers = Counter(dep.name for node in execution_info.graph for _, dep in node.dependencies)
         streams: dict[str, list[Iterator[Any]]] = {}
@@ -291,129 +381,64 @@ class DefaultWorkflowExecutor(WorkflowExecutor):
                 "Use AsyncWorkflowExecutor in async contexts."
             )
 
+        def _compute(step_info: WorkflowStepInfo, context: contextvars.Context) -> Any:
+            assert cache is not None
+            dependencies: Mapping[int | str | Sequence[int | str], Any] = {
+                path: Constructed(_run_step(dep)) for path, dep in step_info.dependencies
+            }
+            if not isinstance(step_info.step, Lazy):
+                raise TypeError(f"Cannot execute archived step '{step_info.name}'.")
+
+            with ExitStack() as lifetime:
+                run = lifetime.enter_context(_step_lifecycle(execution_context, step_info))
+                step = step_info.step.construct(dependencies)
+                result = _resolve_awaitable(step(run.context), step_info.name)
+                result = _materialize_async_iterator_sync(result, step_info.name)
+                if step_info.should_be_cached and not isinstance(cache, EmptyWorkflowCache):
+                    cache[step_info] = result
+                    resolved.add(step_info.fingerprint)
+                    if isinstance(result, (Iterator, BufferedAsyncIteratorState)):
+                        result = restore_stream(cache[step_info])
+                elif isinstance(result, Iterator):
+                    # An unconsumed or partially consumed stream is closed at
+                    # execution exit. Never force an unbounded source to finish.
+                    run.result = result
+                    if close := getattr(result, "close", None):
+                        lifetime.callback(close)
+                    pending = lifetime.pop_all()
+                    cleanup.callback(context.run, pending.close)
+                    result = _lazy_stream(result, context, pending)
+                    count = consumers[step_info.name]
+                    if count and not step_info.name.endswith("!"):
+                        streams[step_info.name] = list(tee(result, count))
+                    return result
+                elif not step_info.name.endswith("!"):
+                    temporary_cache[step_info] = result
+                    result = restore_stream(result)
+                run.result = result
+                return result
+
         def _run_step(step_info: WorkflowStepInfo[WorkflowStep[T]]) -> T:
             assert cache is not None
-            assert callback is not None
-
-            step_state = WorkflowStepState(
-                fingerprint=step_info.fingerprint,
-                status=WorkflowStepStatus.RUNNING,
-                started_at=datetime.datetime.now(),
-            )
-
-            step_context = WorkflowStepContext(step_info, step_state)
-
-            result: T
-
             if step_info.should_be_cached and step_info in cache:
-                logger.info(f"Cached value found for step {step_info.name}")
-                result = cast(T, restore_stream(cache[step_info]))
+                result = _read_cached_step(execution_context, step_info, resolved)
             elif streams.get(step_info.name):
-                result = cast(T, streams[step_info.name].pop())
+                result = streams[step_info.name].pop()
             elif step_info in temporary_cache:
-                logger.info(f"Temporary cached value found for step {step_info.name}")
-                result = cast(T, restore_stream(temporary_cache[step_info]))
+                result = restore_stream(temporary_cache[step_info])
             else:
-                try:
-                    callback.on_step_start(step_context, execution_context)
-                    raw_dependencies: Mapping[Union[int, str, Sequence[Union[int, str]]], Any] = {
-                        path: _run_step(dep) for path, dep in step_info.dependencies
-                    }
-                    if set(raw_dependencies.keys()) != set(path for path, _ in step_info.dependencies):
-                        raise ValueError("Dependencies are not consistent with the graph")
-
-                    # Wrap resolved ref values so colt does not try to re-build them as
-                    # configuration objects (e.g., a dict containing a plain `type` key).
-                    dependencies: Mapping[Union[int, str, Sequence[Union[int, str]]], Any] = {
-                        path: Constructed(value) for path, value in raw_dependencies.items()
-                    }
-
-                    # Type narrowing: ensure we're working with a live step
-                    if not isinstance(step_info.step, Lazy):
-                        raise TypeError(
-                            f"Cannot execute archived step '{step_info.name}'. "
-                            f"Archived steps are immutable snapshots from past executions."
-                        )
-
-                    step = step_info.step.construct(dependencies)
-                    # ``WorkflowStep.__call__`` can only set the context while a
-                    # coroutine object is being created. Keep it active while
-                    # the coroutine (and any async iterator it returns) runs.
-                    with _set_step_context(step_context):
-                        result = cast(T, _resolve_awaitable(step(step_context), step_info.name))
-                        result = cast(T, _materialize_async_iterator_sync(result, step_info.name))
-
-                    if isinstance(result, Iterator):
-                        result = cast(T, _iterate_in_step(result, step_context))
-
-                    if step_info.should_be_cached and not isinstance(cache, EmptyWorkflowCache):
-                        cache[step_info] = result
-                        if isinstance(result, Iterator) or isinstance(result, BufferedAsyncIteratorState):
-                            # NOTE: iterator should be restored since it is consumed by the cache
-                            result = cast(T, restore_stream(cache[step_info]))
-                    elif not step_info.name.endswith("!"):
-                        # NOTE: You can force to run the step without caching by adding "!" at the end of the name
-                        if isinstance(result, Iterator):
-                            # Only buffer the distance between consumers, never
-                            # eagerly exhaust a potentially unbounded stream.
-                            count = consumers[step_info.name]
-                            if count:
-                                copies = list(tee(result, count + 1))
-                                result = cast(T, copies.pop())
-                                streams[step_info.name] = copies
-                        else:
-                            temporary_cache[step_info] = result
-                            result = cast(T, restore_stream(result))
-                except (asyncio.CancelledError, KeyboardInterrupt):
-                    step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.CANCELED)
-                    step_context = dataclasses.replace(step_context, state=step_state)
-                    raise
-                except Exception as e:
-                    step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.FAILURE)
-                    step_context = dataclasses.replace(step_context, state=step_state)
-                    raise e
-                else:
-                    step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.COMPLETED)
-                    step_context = dataclasses.replace(step_context, state=step_state, result=result)
-                finally:
-                    step_state = dataclasses.replace(step_state, finished_at=datetime.datetime.now())
-                    step_context = dataclasses.replace(step_context, state=step_state)
-                    callback.on_step_end(step_context, execution_context)
-
+                context = contextvars.copy_context()
+                result = context.run(_compute, step_info, context)
             if step_info.fieldref is not None:
-                result = cast(T, xgetattr(result, step_info.fieldref))
+                result = xgetattr(result, step_info.fieldref)
+            return cast(T, result)
 
-            return result
-
-        try:
-            ctx = contextvars.copy_context()
-
-            def execute() -> None:
-                logger.info("Starting workflow execution %s...", execution_info.id)
-                _EXECUTION_CONTEXT.set(execution_context)
-                for step_info in execution_info.graph:
-                    logger.info("Running step %s...", step_info.name)
-                    _run_step(step_info)
-
-            ctx.run(execute)
-
-        except (asyncio.CancelledError, KeyboardInterrupt):
-            execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.CANCELED)
-            execution_context = dataclasses.replace(execution_context, state=execution_state)
-            raise
-        except Exception as e:
-            execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.FAILURE)
-            execution_context = dataclasses.replace(execution_context, state=execution_state)
-            raise e
-        else:
-            execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.COMPLETED)
-            execution_context = dataclasses.replace(execution_context, state=execution_state)
-        finally:
-            execution_state = dataclasses.replace(execution_state, finished_at=datetime.datetime.now())
-            execution_context = dataclasses.replace(execution_context, state=execution_state)
-            callback.on_execution_end(execution_context)
-
-        return dataclasses.replace(execution_context, state=execution_state)
+        with _execution_lifecycle(execution_context), cleanup_stack() as cleanup:
+            logger.info("Starting workflow execution %s...", execution_info.id)
+            for step_info in execution_info.graph:
+                logger.info("Running step %s...", step_info.name)
+                _run_step(step_info)
+        return execution_context
 
 
 def use_execution_context() -> Optional[WorkflowExecutionContext]:
@@ -476,151 +501,75 @@ class AsyncWorkflowExecutor(WorkflowExecutor):
         )
         execution_context = WorkflowExecutionContext(execution_info, execution_state, cache, callback)
 
-        callback.on_execution_start(execution_context)
-
-        execution_state = dataclasses.replace(execution_state, execution_id=execution_info.id)
-        execution_context = dataclasses.replace(execution_context, state=execution_state)
-
         semaphore = asyncio.Semaphore(self._max_concurrency) if self._max_concurrency is not None else None
-        temporary_cache: dict[str, Any] = {}
-        running_tasks: dict[str, asyncio.Task[Any]] = {}
+        tasks: dict[str, asyncio.Task[None]] = {}
+        transient: dict[str, Any] = {}
+        aborted: WorkflowExecutionAborted | None = None
 
-        async def _run_step_raw(step_info: WorkflowStepInfo[WorkflowStep[Any]]) -> Any:
+        async def compute(context: WorkflowStepContext, step: WorkflowStep) -> Any:
+            output = step(context)
+            if inspect.isawaitable(output):
+                output = await output
+            if isinstance(output, AsyncIterator):
+                return await buffer_async_iterator(output)
+            if isinstance(output, Iterator):
+                return BufferedSyncIteratorState(output)
+            return output
+
+        async def execute(info: WorkflowStepInfo) -> None:
+            nonlocal aborted
             assert cache is not None
+            try:
+                # The graph is topologically ordered. Every consumer observes the
+                # same completed task, including a failed cache read or hook.
+                for _, dep in info.dependencies:
+                    await tasks[dep.name]
+                if info.should_be_cached and info in cache:
+                    with _step_lifecycle(execution_context, info, cached=True) as run:
+                        run.result = restore_stream(cache[info])
+                    return
 
-            fp = step_info.fingerprint
-            if step_info.should_be_cached and step_info in cache:
-                logger.info(f"Cached value found for step {step_info.name}")
-                return restore_stream(cache[step_info])
-            if fp in temporary_cache:
-                logger.info(f"Temporary cached value found for step {step_info.name}")
-                return restore_stream(temporary_cache[fp])
+                dependencies = {}
+                for path, dep in info.dependencies:
+                    # Every consumer reopens persisted results, including on
+                    # the first execution. Only transient values are shared.
+                    value = transient[dep.name] if dep.name in transient else cache[dep]
+                    value = restore_stream(value)
+                    if dep.fieldref is not None:
+                        value = xgetattr(value, dep.fieldref)
+                    dependencies[path] = Constructed(value)
 
-            if fp in running_tasks:
-                return restore_stream(await running_tasks[fp])
-
-            async def _execute_step(
-                dependencies: Mapping[Union[int, str, Sequence[Union[int, str]]], Any],
-            ) -> Any:
-                assert callback is not None
-
-                step_state = WorkflowStepState(
-                    fingerprint=step_info.fingerprint,
-                    status=WorkflowStepStatus.RUNNING,
-                    started_at=datetime.datetime.now(),
-                )
-                step_context = WorkflowStepContext(step_info, step_state)
-
-                try:
-                    callback.on_step_start(step_context, execution_context)
-
-                    if not isinstance(step_info.step, Lazy):
-                        raise TypeError(
-                            f"Cannot execute archived step '{step_info.name}'. "
-                            "Archived steps are immutable snapshots from past executions."
-                        )
-
-                    step = step_info.step.construct(dependencies)
-
-                    async def _call_step() -> Any:
-                        # Call the step and, while still holding the concurrency
-                        # slot, fully materialize any streaming result. Buffering
-                        # here (rather than after the semaphore is released) makes
-                        # the real streaming work count against `max_concurrency`
-                        # and produces a replayable snapshot that every consumer
-                        # can iterate independently.
-                        with _set_step_context(step_context):
-                            output = step(step_context)
-                            if inspect.isawaitable(output):
-                                output = await cast(Any, output)
-                            if isinstance(output, AsyncIterator):
-                                return await buffer_async_iterator(output)
-                            if isinstance(output, Iterator):
-                                return BufferedSyncIteratorState(output)
-                            return output
-
+                with _step_lifecycle(execution_context, info) as run:
+                    if not isinstance(info.step, Lazy):
+                        raise TypeError(f"Cannot execute archived step '{info.name}'.")
+                    step = info.step.construct(dependencies)
                     if semaphore is None:
-                        result = await _call_step()
+                        result = await compute(run.context, step)
                     else:
                         async with semaphore:
-                            result = await _call_step()
+                            result = await compute(run.context, step)
+                    if info.should_be_cached and not isinstance(cache, EmptyWorkflowCache):
+                        cache[info] = result
+                    else:
+                        transient[info.name] = result
+                    run.result = restore_stream(result)
+            except WorkflowExecutionAborted as exc:
+                aborted = exc
+                for task in tasks.values():
+                    if task is not asyncio.current_task():
+                        task.cancel()
+                raise
 
-                    if step_info.should_be_cached and not isinstance(cache, EmptyWorkflowCache):
-                        cache[step_info] = result
-                    elif not step_info.name.endswith("!"):
-                        temporary_cache[fp] = result
-                except (asyncio.CancelledError, KeyboardInterrupt):
-                    step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.CANCELED)
-                    step_context = dataclasses.replace(step_context, state=step_state)
-                    raise
-                except Exception as e:
-                    step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.FAILURE)
-                    step_context = dataclasses.replace(step_context, state=step_state)
-                    raise e
-                else:
-                    step_state = dataclasses.replace(step_state, status=WorkflowStepStatus.COMPLETED)
-                    step_context = dataclasses.replace(step_context, state=step_state, result=result)
-                finally:
-                    step_state = dataclasses.replace(step_state, finished_at=datetime.datetime.now())
-                    step_context = dataclasses.replace(step_context, state=step_state)
-                    callback.on_step_end(step_context, execution_context)
-
-                return result
-
-            async def _resolve_and_execute() -> Any:
-                # Resolve dependencies before starting the actual execution.
-                dependency_items = list(step_info.dependencies)
-                dependency_values = await asyncio.gather(*(_run_step(dep) for _, dep in dependency_items))
-                dependencies: Mapping[Union[int, str, Sequence[Union[int, str]]], Any] = cast(
-                    Mapping[Union[int, str, Sequence[Union[int, str]]], Any],
-                    {path: Constructed(value) for (path, _), value in zip(dependency_items, dependency_values)},
-                )
-                return await _execute_step(dependencies)
-
-            task = asyncio.create_task(_resolve_and_execute())
-            running_tasks[fp] = task
-            try:
-                return restore_stream(await task)
-            finally:
-                current = running_tasks.get(fp)
-                if current is task and task.done():
-                    running_tasks.pop(fp, None)
-
-        async def _run_step(step_info: WorkflowStepInfo[WorkflowStep[T]]) -> T:
-            result = await _run_step_raw(step_info)
-            if step_info.fieldref is not None:
-                result = cast(T, xgetattr(result, step_info.fieldref))
-            return cast(T, result)
-
-        token = _EXECUTION_CONTEXT.set(execution_context)
-        tasks = [asyncio.create_task(_run_step(step_info)) for step_info in execution_info.graph]
-        try:
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-            # A real failure takes precedence over cancellation of another
-            # step. A cancelled child alone must not complete the workflow.
-            for task in tasks:
+        with _execution_lifecycle(execution_context):
+            for info in execution_info.graph:
+                tasks[info.name] = asyncio.create_task(execute(info))
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            for task in tasks.values():
                 if not task.cancelled() and (error := task.exception()) is not None:
-                    raise error
-            if any(task.cancelled() for task in tasks):
+                    if not isinstance(error, WorkflowExecutionAborted):
+                        raise error
+            if aborted is not None:
+                raise aborted
+            if any(task.cancelled() for task in tasks.values()):
                 raise asyncio.CancelledError()
-        except (asyncio.CancelledError, KeyboardInterrupt):
-            execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.CANCELED)
-            execution_context = dataclasses.replace(execution_context, state=execution_state)
-            raise
-        except Exception as e:
-            execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.FAILURE)
-            execution_context = dataclasses.replace(execution_context, state=execution_state)
-            raise e
-        else:
-            execution_state = dataclasses.replace(execution_state, status=WorkflowExecutionStatus.COMPLETED)
-            execution_context = dataclasses.replace(execution_context, state=execution_state)
-        finally:
-            execution_state = dataclasses.replace(execution_state, finished_at=datetime.datetime.now())
-            execution_context = dataclasses.replace(execution_context, state=execution_state)
-            try:
-                callback.on_execution_end(execution_context)
-            finally:
-                _EXECUTION_CONTEXT.reset(token)
-
-        return dataclasses.replace(execution_context, state=execution_state)
+        return execution_context

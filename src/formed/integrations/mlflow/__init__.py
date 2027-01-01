@@ -1,4 +1,5 @@
 from .workflow import (
+    MlflowRunCache,
     MlflowWorkflowCache,
     MlflowWorkflowCallback,
     MlflowWorkflowOrganizer,
@@ -7,6 +8,7 @@ from .workflow import (
 )
 
 __all__ = [
+    "MlflowRunCache",
     "MlflowWorkflowCache",
     "MlflowWorkflowCallback",
     "MlflowWorkflowOrganizer",

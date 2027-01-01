@@ -52,7 +52,8 @@ class StaticLabelWeighter(BaseLabelWeighter):
 
     def __init__(self, weights: ArrayCompatible) -> None:
         super().__init__()
-        self._weights = nnx.Param(ensure_jax_array(weights), mutable=False)
+        # Keep fixed class weights in non-trainable state across NNX transforms.
+        self._weights = nnx.BatchStat(ensure_jax_array(weights))
 
     def __call__(
         self,
@@ -74,7 +75,7 @@ class BalancedByDistributionLabelWeighter(BaseLabelWeighter):
     """
 
     def __init__(self, distribution: ArrayCompatible, eps: float = 1e-8) -> None:
-        self._distribution = nnx.Param(ensure_jax_array(distribution), mutable=False)
+        self._distribution = nnx.BatchStat(ensure_jax_array(distribution))
         self._eps = eps
 
     def __call__(

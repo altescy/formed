@@ -1,5 +1,6 @@
 from .cache import (
     FilesystemWorkflowCache,
+    ICacheKey,
     MemoryWorkflowCache,
     WorkflowCache,
 )
@@ -11,6 +12,7 @@ from .constants import (
 from .executor import (
     AsyncWorkflowExecutor,
     DefaultWorkflowExecutor,
+    WorkflowExecutionAborted,
     WorkflowExecutionContext,
     WorkflowExecutionID,
     WorkflowExecutionInfo,
@@ -27,13 +29,23 @@ from .organizer import (
     MemoryWorkflowOrganizer,
     WorkflowOrganizer,
 )
+from .outputs import Metrics
+from .reporter import WorkflowReport, use_reporter
+from .session import (
+    WorkflowSessionContext,
+    WorkflowSessionID,
+    WorkflowSessionInfo,
+    WorkflowSessionMetadata,
+    WorkflowSessionState,
+    WorkflowSessionStatus,
+    use_session_context,
+)
 from .settings import WorkflowSettings
 from .step import (
     WorkflowStep,
     WorkflowStepArgFlag,
     WorkflowStepContext,
     WorkflowStepInfo,
-    WorkflowStepResultFlag,
     WorkflowStepState,
     WorkflowStepStatus,
     get_step_logger_from_info,
@@ -46,6 +58,7 @@ from .step import (
 __all__ = [
     # cache
     "WorkflowCache",
+    "ICacheKey",
     "MemoryWorkflowCache",
     "FilesystemWorkflowCache",
     # callback
@@ -63,6 +76,7 @@ __all__ = [
     "WorkflowExecutionMetadata",
     "WorkflowExecutionState",
     "WorkflowExecutionStatus",
+    "WorkflowExecutionAborted",
     "WorkflowExecutionContext",
     "use_execution_context",
     # format
@@ -76,6 +90,19 @@ __all__ = [
     "WorkflowOrganizer",
     "MemoryWorkflowOrganizer",
     "FilesystemWorkflowOrganizer",
+    # outputs
+    "Metrics",
+    # reporter
+    "WorkflowReport",
+    "use_reporter",
+    # session
+    "WorkflowSessionContext",
+    "WorkflowSessionID",
+    "WorkflowSessionInfo",
+    "WorkflowSessionMetadata",
+    "WorkflowSessionState",
+    "WorkflowSessionStatus",
+    "use_session_context",
     # settings
     "WorkflowSettings",
     # step
@@ -85,7 +112,6 @@ __all__ = [
     "WorkflowStepState",
     "WorkflowStepStatus",
     "WorkflowStepArgFlag",
-    "WorkflowStepResultFlag",
     "step",
     "use_step_context",
     "use_step_logger",

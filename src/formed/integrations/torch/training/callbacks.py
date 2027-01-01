@@ -9,14 +9,13 @@ Key Components:
     - `TorchTrainingCallback`: Base class for all callbacks
     - `EvaluationCallback`: Computes metrics using custom evaluators
     - `EarlyStoppingCallback`: Stops training based on metric improvements
-    - `MlflowCallback`: Logs metrics to MLflow
+    - `GradientNormCallback`: Reports the gradient norm at training logs
 
 Features:
     - Hook points at training/epoch/batch start and end
     - Metric computation and logging
     - Model checkpointing
     - Early stopping with patience
-    - MLflow integration
     - Extensible for custom callbacks
 
 Examples:
@@ -24,7 +23,7 @@ Examples:
     ...     TorchTrainer,
     ...     EarlyStoppingCallback,
     ...     EvaluationCallback,
-    ...     MlflowCallback
+    ...     GradientNormCallback
     ... )
     >>>
     >>> trainer = TorchTrainer(
@@ -33,7 +32,7 @@ Examples:
     ...     callbacks=[
     ...         EvaluationCallback(my_evaluator),
     ...         EarlyStoppingCallback(patience=5, metric="-val/loss"),
-    ...         MlflowCallback()
+    ...         GradientNormCallback()
     ...     ]
     ... )
 
@@ -42,13 +41,20 @@ Examples:
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Generic, Optional
+from typing import TYPE_CHECKING, Generic
 
 from colt import Registrable
 from typing_extensions import Self
 
 from formed.integrations._early_stopping import EarlyStoppingDecision, EarlyStoppingMonitor
-from formed.workflow import use_step_logger, use_step_workdir
+from formed.workflow import (
+    Metrics,
+    use_execution_context,
+    use_reporter,
+    use_session_context,
+    use_step_logger,
+    use_step_workdir,
+)
 
 from ..model import BaseTorchModel
 from ..types import IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
@@ -66,16 +72,14 @@ class TorchTrainingCallback(Registrable):
     during training. Subclasses can override any hook method to implement
     custom behavior such as logging, checkpointing, or early stopping.
 
-    Hook execution order:
-        1. `on_training_start` - once at the beginning
-        2. `on_epoch_start` - at the start of each epoch
-        3. `on_batch_start` - before each training batch
-        4. `on_batch_end` - after each training batch
-        5. `on_eval_start` - before evaluation (returns evaluator)
-        6. `on_eval_end` - after evaluation with computed metrics
-        7. `on_log` - when metrics are logged
-        8. `on_epoch_end` - at the end of each epoch
-        9. `on_training_end` - once at the end (can modify final state)
+    The trainer calls `on_training_start` in registration order. Each successful
+    start guarantees one `on_training_cleanup` call in reverse order, including
+    on interruption or failure. If start fails, the callback must release any
+    resources it acquired before raising.
+
+    `on_training_end` runs in registration order after normal completion or
+    early stopping. Each callback receives the state returned by the previous
+    callback. An exception stops this chain and triggers cleanup.
 
     Examples:
         >>> @TorchTrainingCallback.register("my_callback")
@@ -100,6 +104,10 @@ class TorchTrainingCallback(Registrable):
         state: TrainState,
     ) -> TrainState:
         return state
+
+    def on_training_cleanup(self) -> None:
+        """Release resources owned by this callback without changing the training result."""
+        pass
 
     def on_epoch_start(
         self,
@@ -218,8 +226,9 @@ class EarlyStoppingCallback(TorchTrainingCallback):
     """Callback for early stopping based on metric improvements.
 
     This callback monitors a specified metric and stops training if it
-    doesn't improve for a given number of evaluations (patience). The
-    best model is automatically saved and restored at the end of training.
+    doesn't improve for a given number of evaluations (patience). It restores
+    the best checkpoint on normal completion or early stopping. Cleanup removes
+    the temporary checkpoint even if training or restoration fails.
 
     Args:
         patience: Number of evaluations without improvement before stopping.
@@ -266,9 +275,6 @@ class EarlyStoppingCallback(TorchTrainingCallback):
         state: TrainState,
     ) -> None:
         self._monitor.reset()
-        if self._checkpoint is not None:
-            self._checkpoint.cleanup()
-            self._checkpoint = None
 
     def on_eval_end(
         self,
@@ -319,58 +325,23 @@ class EarlyStoppingCallback(TorchTrainingCallback):
                 )
             return state
 
-        with self._checkpoint as directory:
-            logger.info("Loading best state from early stopping checkpoint.")
-            state.load_state_dict(torch.load(Path(directory) / "state.pth", map_location="cpu"))
-        self._checkpoint = None
+        logger.info("Loading best state from early stopping checkpoint.")
+        state.load_state_dict(torch.load(Path(self._checkpoint.name) / "state.pth", map_location="cpu"))
         return state
 
+    def on_training_cleanup(self) -> None:
+        checkpoint, self._checkpoint = self._checkpoint, None
+        if checkpoint is not None:
+            checkpoint.cleanup()
 
-@TorchTrainingCallback.register("mlflow")
-class MlflowCallback(TorchTrainingCallback):
-    """Callback for logging metrics to MLflow.
 
-    This callback automatically logs training and validation metrics to
-    MLflow when used within a workflow step that has MLflow tracking enabled.
+@TorchTrainingCallback.register("gradient_norm")
+class GradientNormCallback(TorchTrainingCallback):
+    """Report the L2 norm of the gradients present at each training log.
 
-    Examples:
-        >>> from formed.integrations.torch import TorchTrainer, MlflowCallback
-        >>>
-        >>> trainer = TorchTrainer(
-        ...     train_dataloader=train_loader,
-        ...     val_dataloader=val_loader,
-        ...     callbacks=[MlflowCallback()]
-        ... )
-
-    Note:
-        Requires the formed mlflow integration and must be used within
-        a workflow step with MLflow tracking configured.
-
+    The value reflects any accumulation, scaling or clipping already applied
+    by the training engine. Skip validation and steps without gradients.
     """
-
-    def __init__(self) -> None:
-        from formed.integrations.mlflow.workflow import MlflowLogger
-
-        self._mlflow_logger: Optional[MlflowLogger] = None
-
-    def on_training_start(
-        self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
-        model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
-        state: TrainState,
-    ) -> None:
-        from formed.integrations.mlflow.workflow import use_mlflow_logger
-        from formed.workflow import use_step_logger
-
-        # Only main process logs to MLflow
-        if not trainer.distributor.is_main_process:
-            return
-
-        logger = use_step_logger(__name__)
-
-        self._mlflow_logger = use_mlflow_logger()
-        if self._mlflow_logger is None:
-            logger.warning("MlflowLogger not found. Skipping logging.")
 
     def on_log(
         self,
@@ -380,36 +351,10 @@ class MlflowCallback(TorchTrainingCallback):
         metrics: Mapping[str, float],
         prefix: str = "",
     ) -> None:
-        # Only main process logs to MLflow
-        if not trainer.distributor.is_main_process:
+        if not model.training or not trainer.distributor.is_main_process:
             return
-
-        metrics = {prefix + key: value for key, value in metrics.items()}
-        if self._mlflow_logger is not None:
-            # Log all metrics
-            for key, value in metrics.items():
-                self._mlflow_logger.log_metric(key, value, step=int(state.step))
-
-            # Log learning rate
-            learning_rate = state.get_learning_rate()
-            if learning_rate is not None:
-                self._mlflow_logger.log_metric("learning_rate", learning_rate, step=int(state.step))
-
-            # Log gradient norm
-            gradient_norm = state.get_gradient_norm()
-            if gradient_norm is not None:
-                self._mlflow_logger.log_metric("gradient_norm", gradient_norm, step=int(state.step))
-
-    def on_epoch_end(
-        self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
-        model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
-        state: TrainState,
-        epoch: int,
-    ) -> None:
-        # Only main process logs to MLflow
-        if not trainer.distributor.is_main_process:
+        if use_execution_context() is None and use_session_context() is None:
             return
-
-        if self._mlflow_logger is not None:
-            self._mlflow_logger.log_metric("epoch", epoch, step=int(state.step))
+        if (norm := state.get_gradient_norm()) is not None:
+            report = use_reporter()
+            report(Metrics({"gradient_norm": norm}, step=int(state.step)))

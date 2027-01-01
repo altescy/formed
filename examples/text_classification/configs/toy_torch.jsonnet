@@ -81,7 +81,7 @@ local evaluator = {
           optimizer: { type: 'torch.optim:Adam', lr: 1e-3 },
         },
         callbacks: [
-          { type: 'mlflow' },
+          { type: 'gradient_norm' },  // Optional L2 norm at training logs
           { type: 'evaluation', evaluator: evaluator },
           { type: 'early_stopping', patience: 3, metric: '+val/fbeta' },
         ],

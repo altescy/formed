@@ -1,6 +1,6 @@
 """Training infrastructure for PyTorch models."""
 
-from .callbacks import EarlyStoppingCallback, EvaluationCallback, MlflowCallback, TorchTrainingCallback
+from .callbacks import EarlyStoppingCallback, EvaluationCallback, GradientNormCallback, TorchTrainingCallback
 from .engine import DefaultTorchTrainingEngine, TorchTrainingEngine
 from .exceptions import StopEarly
 from .state import TrainState
@@ -10,7 +10,7 @@ __all__ = [
     # callbacks
     "EarlyStoppingCallback",
     "EvaluationCallback",
-    "MlflowCallback",
+    "GradientNormCallback",
     "TorchTrainingCallback",
     # engine
     "DefaultTorchTrainingEngine",

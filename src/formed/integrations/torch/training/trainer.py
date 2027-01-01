@@ -11,7 +11,7 @@ Key Features:
     - Integration with PyTorch optimizers
     - Rich progress bars with training metrics
     - Early stopping and checkpointing
-    - MLflow integration
+    - Automatic reporting of metrics to the active workflow
 
 Examples:
     >>> from formed.integrations.torch import (
@@ -50,15 +50,16 @@ Examples:
 """
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Generic, Literal, Optional, cast
 
 import torch
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeRemainingColumn
 
-from formed.common.ctxutils import closing
+from formed.common.ctxutils import cleanup_stack, closing
 from formed.common.rich import STDERR_CONSOLE
-from formed.workflow import use_step_logger
+from formed.workflow import Metrics, WorkflowExecutionAborted, use_reporter, use_step_logger
 
 from ..context import use_device
 from ..distributors import BaseDistributor, SingleDeviceDistributor
@@ -176,6 +177,41 @@ class TorchTrainer(
     def distributor(self) -> BaseDistributor:
         return self._distributor
 
+    @contextmanager
+    def _reporting(self) -> Iterator[bool]:
+        """Agree on the reporting outcome before any rank enters the next collective."""
+        main = self._distributor.is_main_process
+        if self._distributor.world_size <= 1:
+            yield main
+            return
+
+        # on_log runs on every rank. Count each outcome separately so that
+        # concurrent interruptions cannot add up to a different outcome.
+        error: BaseException | None = None
+        outcome = torch.zeros(3, dtype=torch.int, device=self._distributor.device)
+        try:
+            yield main
+        except BaseException as exc:
+            error = exc
+            if isinstance(exc, StopEarly):
+                outcome[0] = 1
+            elif isinstance(exc, WorkflowExecutionAborted):
+                outcome[1] = 1
+            else:
+                outcome[2] = 1
+
+        stopped, aborted, failed = self._distributor.reduce(outcome, op="sum").tolist()
+        if failed:
+            if error is not None and not isinstance(error, (StopEarly, WorkflowExecutionAborted)):
+                raise error
+            raise RuntimeError("Reporting failed on another rank") from error
+        if aborted:
+            if isinstance(error, WorkflowExecutionAborted):
+                raise error
+            raise WorkflowExecutionAborted("Reporting aborted on another rank") from error
+        if stopped:
+            raise error if error is not None else StopEarly()
+
     def train(
         self,
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
@@ -211,11 +247,10 @@ class TorchTrainer(
         logger = use_step_logger(__name__)
 
         # Set device context for ensure_torch_tensor
-        try:
+        with cleanup_stack() as stack:
+            stack.callback(self._distributor.cleanup)
             with use_device(self._distributor.device):
                 return self._train_impl(model, train_dataset, val_dataset, state, logger)
-        finally:
-            self._distributor.cleanup()
 
     def _train_impl(
         self,
@@ -236,8 +271,7 @@ class TorchTrainer(
         if state is None:
             state = self._engine.create_state(self, model)
 
-        for callback in self._callbacks:
-            callback.on_training_start(self, model, state)
+        report = use_reporter()
 
         def new_epoch(epoch: int) -> None:
             assert state is not None
@@ -250,6 +284,9 @@ class TorchTrainer(
             assert state is not None
             for callback in self._callbacks:
                 callback.on_epoch_end(self, model, state, epoch)
+            with self._reporting() as main:
+                if main:
+                    report(Metrics({"epoch": epoch}, step=int(state.step)))
 
         def new_batch(epoch: int) -> None:
             assert state is not None
@@ -286,14 +323,21 @@ class TorchTrainer(
             for callback in self._callbacks:
                 callback.on_eval_end(self, model, state, metrics, prefix)
 
-        def log(metrics: Mapping[str, float], prefix: str) -> None:
+        def log(metrics: Mapping[str, float], *, training: bool) -> None:
             assert state is not None
-            if not metrics:
-                return
-            if self._distributor.is_main_process:
+            prefix = self._train_prefix if training else self._val_prefix
+            if metrics and self._distributor.is_main_process:
                 logger.info("%s", ", ".join(f"{prefix}{k}={v:.4f}" for k, v in metrics.items()))
-            for callback in self._callbacks:
-                callback.on_log(self, model, state, metrics, prefix=prefix)
+            with self._reporting() as main:
+                if metrics or training:
+                    for callback in self._callbacks:
+                        callback.on_log(self, model, state, metrics, prefix=prefix)
+                if main:
+                    values = {prefix + key: value for key, value in metrics.items()}
+                    if training and (lr := state.get_learning_rate()) is not None:
+                        values["learning_rate"] = float(lr)
+                    if values:
+                        report(Metrics(values, step=int(state.step)))
 
         def do_evaluation(progress: Progress) -> None:
             if not val_dataset:
@@ -304,23 +348,26 @@ class TorchTrainer(
 
             evaluators = new_evaluators()
 
-            model.eval()
+            # Restore the previous mode before any subsequent training log.
+            with cleanup_stack() as stack:
+                stack.callback(model.train, model.training)
+                model.eval()
 
-            with (
-                torch.inference_mode(),
-                closing(self._val_dataloader(val_dataset)) as val_dataloader,
-            ):
-                task = progress.add_task("Evaluation", total=len(val_dataloader))
-                for batch in val_dataloader:
-                    batch = move_to_device(batch, self._distributor.device)
-                    output = self._engine.eval_step(batch, state, self)
-                    update_metrics(evaluators, batch, output)
-                    progress.advance(task)
-            progress.remove_task(task)
+                with (
+                    torch.inference_mode(),
+                    closing(self._val_dataloader(val_dataset)) as val_dataloader,
+                ):
+                    task = progress.add_task("Evaluation", total=len(val_dataloader))
+                    for batch in val_dataloader:
+                        batch = move_to_device(batch, self._distributor.device)
+                        output = self._engine.eval_step(batch, state, self)
+                        update_metrics(evaluators, batch, output)
+                        progress.advance(task)
+                progress.remove_task(task)
 
-            computed_metrics = compute_metrics(evaluators)
-            log(computed_metrics, prefix=self._val_prefix)
-            finalize_evaluation(computed_metrics, prefix=self._val_prefix)
+                computed_metrics = compute_metrics(evaluators)
+                log(computed_metrics, training=False)
+                finalize_evaluation(computed_metrics, prefix=self._val_prefix)
 
         def is_logging_step(step: int) -> bool:
             return (self._logging_strategy == "step" and step % self._logging_interval == 0) or (
@@ -336,67 +383,72 @@ class TorchTrainer(
         def is_eval_eopch(epoch: int) -> bool:
             return self._eval_strategy == "epoch" and epoch % self._eval_interval == 0
 
-        evaluators = new_evaluators()
+        with cleanup_stack() as stack:
+            for callback in self._callbacks:
+                callback.on_training_start(self, model, state)
+                stack.callback(callback.on_training_cleanup)
 
-        try:
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("{task.description}"),
-                BarColumn(),
-                MofNCompleteColumn(),
-                TimeRemainingColumn(),
-                console=STDERR_CONSOLE,
-            ) as progress:
-                task = progress.add_task("Training", total=None)
-                for epoch in range(1, self._max_epochs + 1):
-                    assert state is not None
-                    new_epoch(epoch)
+            evaluators = new_evaluators()
 
-                    with closing(self._train_dataloader(train_dataset)) as train_dataloader:
-                        batch_count = len(train_dataloader)
-                        if epoch == 1:
-                            progress.update(task, total=batch_count * self._max_epochs)
-                        for index, batch in enumerate(train_dataloader, start=1):
-                            new_batch(epoch)
+            try:
+                with Progress(
+                    SpinnerColumn(),
+                    TextColumn("{task.description}"),
+                    BarColumn(),
+                    MofNCompleteColumn(),
+                    TimeRemainingColumn(),
+                    console=STDERR_CONSOLE,
+                ) as progress:
+                    task = progress.add_task("Training", total=None)
+                    for epoch in range(1, self._max_epochs + 1):
+                        assert state is not None
+                        new_epoch(epoch)
 
-                            model.train()
+                        with closing(self._train_dataloader(train_dataset)) as train_dataloader:
+                            batch_count = len(train_dataloader)
+                            if epoch == 1:
+                                progress.update(task, total=batch_count * self._max_epochs)
+                            for index, batch in enumerate(train_dataloader, start=1):
+                                new_batch(epoch)
 
-                            batch = move_to_device(batch, self._distributor.device)
-                            output = self._engine.train_step(batch, state, self)
-                            if index == batch_count:
-                                self._engine.flush_gradients(state)
+                                model.train()
 
-                            update_metrics(evaluators, batch, output)
+                                batch = move_to_device(batch, self._distributor.device)
+                                output = self._engine.train_step(batch, state, self)
+                                if index == batch_count:
+                                    self._engine.flush_gradients(state)
 
-                            if is_logging_step(int(state.step)):
-                                train_metrics = compute_metrics(evaluators)
-                                log(train_metrics, prefix=self._train_prefix)
-                                finalize_evaluation(train_metrics, prefix=self._train_prefix)
-                                evaluators = new_evaluators()
+                                update_metrics(evaluators, batch, output)
 
-                            finalize_batch(epoch, output)
+                                if is_logging_step(int(state.step)):
+                                    train_metrics = compute_metrics(evaluators)
+                                    log(train_metrics, training=True)
+                                    finalize_evaluation(train_metrics, prefix=self._train_prefix)
+                                    evaluators = new_evaluators()
 
-                            progress.advance(task)
+                                finalize_batch(epoch, output)
 
-                            if is_eval_step(int(state.step)):
-                                do_evaluation(progress)
+                                progress.advance(task)
 
-                    if is_logging_epoch(epoch):
-                        train_metrics = compute_metrics(evaluators)
-                        log(train_metrics, prefix=self._train_prefix)
-                        finalize_evaluation(train_metrics, prefix=self._train_prefix)
-                        evaluators = new_evaluators()
+                                if is_eval_step(int(state.step)):
+                                    do_evaluation(progress)
 
-                    if is_eval_eopch(epoch):
-                        do_evaluation(progress)
+                        if is_logging_epoch(epoch) and not is_logging_step(int(state.step)):
+                            train_metrics = compute_metrics(evaluators)
+                            log(train_metrics, training=True)
+                            finalize_evaluation(train_metrics, prefix=self._train_prefix)
+                            evaluators = new_evaluators()
 
-                    finalize_epoch(epoch)
-        except StopEarly:
-            assert state is not None
-            if self._distributor.is_main_process:
-                logger.info(f"Training stopped early at {state.step} steps.")
+                        if is_eval_eopch(epoch):
+                            do_evaluation(progress)
 
-        for callback in self._callbacks:
-            state = callback.on_training_end(self, model, state)
+                        finalize_epoch(epoch)
+            except StopEarly:
+                assert state is not None
+                if self._distributor.is_main_process:
+                    logger.info(f"Training stopped early at {state.step} steps.")
 
-        return state
+            for callback in self._callbacks:
+                state = callback.on_training_end(self, model, state)
+
+            return state
