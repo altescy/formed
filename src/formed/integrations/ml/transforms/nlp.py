@@ -50,6 +50,7 @@ from ..types import (  # noqa: F401
     AsBatch,
     AsConverter,
     AsInstance,
+    AsModelInput,
     DataModuleModeT,
     IDSequenceBatch,
     IIDSequenceBatch,
@@ -418,6 +419,7 @@ class Tokenizer(
         Union[str, Sequence[str], AnalyzedText],
         "Tokenizer[AsInstance]",
         "Tokenizer[AsBatch]",
+        "Tokenizer[AsModelInput]",
     ],
     Generic[DataModuleModeT],
 ):
@@ -429,7 +431,7 @@ class Tokenizer(
     to indexed representations suitable for neural models.
 
     Type Parameters:
-        DataModuleModeT: Current mode (AsConverter, AsInstance, or AsBatch)
+        DataModuleModeT: Current mode (AsConverter, AsInstance, AsBatch, or AsModelInput)
 
     Attributes:
         surfaces: Required token sequence indexer for surface forms (words).

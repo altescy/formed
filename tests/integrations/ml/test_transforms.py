@@ -60,6 +60,54 @@ def test_extra_requires_consistent_presence_within_a_batch() -> None:
             dm.batch([{}, {field: 1}])
 
 
+def test_model_inputs_preserve_values_and_drop_only_metadata() -> None:
+    class StaticScale(BaseTransform[dict, int, int, tuple[int, ...]]):
+        __is_static__ = True
+
+        def instance(self, obj: int, /) -> int:
+            return obj
+
+        def batch(self, batch: Sequence[int], /) -> tuple[int, ...]:
+            return tuple(batch)
+
+    class Sample(DataModule):
+        id: MetadataTransform
+        value: ScalarTransform
+
+    class Dataset(DataModule):
+        sample: Sample
+        scale: StaticScale
+        note: Extra[MetadataTransform] = Extra.default()
+        optional: Extra[Sample] = Extra.default()
+
+    dm = Dataset(
+        sample=Sample(id=MetadataTransform(), value=ScalarTransform()),
+        scale=StaticScale(),
+        note=MetadataTransform(),
+        optional=Sample(id=MetadataTransform(), value=ScalarTransform()),
+    )
+    sample = {"id": "a", "value": 1}
+    batch = dm.batch([{"sample": sample, "scale": 2, "note": "hello", "optional": sample}])
+    inputs = dm.model_inputs(batch)
+    assert inputs.__mode__ == inputs.sample.__mode__ == inputs.optional.__mode__ == DataModuleMode.AS_MODEL_INPUT
+    assert inputs.sample.id is inputs.note is inputs.optional.id is None
+    assert inputs.sample.value is batch.sample.value
+    assert inputs.scale == (2,)
+    assert len(inputs) == len(inputs.sample) == 1
+    assert batch.__mode__ == batch.sample.__mode__ == DataModuleMode.AS_BATCH
+    assert batch.sample.id == batch.optional.id == ["a"] and batch.note == ["hello"]
+    missing = dm.model_inputs(dm.batch([{"sample": sample, "scale": 3}]))
+    assert missing.optional is missing.note is None
+    with pytest.raises(TypeError, match="Expected a batch"):
+        dm.model_inputs(inputs)
+    with pytest.raises(TypeError, match="Expected a batch"):
+        dm.model_inputs(batch.sample)
+    with pytest.raises(TypeError, match="converter"):
+        batch.model_inputs(batch)
+    with pytest.raises(ValueError, match="populated extra field"):
+        dataclasses.replace(dm, note=None).model_inputs(batch)
+
+
 def test_jax_batch_size_tracks_transformed_arrays() -> None:
     jax = pytest.importorskip("jax")
 
@@ -115,6 +163,11 @@ def test_jax_preserves_datamodule_modes_and_metadata() -> None:
         assert result.note == ["first", "first"]
         numpy.testing.assert_array_equal(result.sample.value, [2, 2])
     assert jax.jit(lambda x: len(x))(batch) == 2
+    inputs = dm.model_inputs(batch)
+    sliced = jax.jit(lambda x: jax.tree_util.tree_map(lambda y: y[:1], x))(inputs)
+    assert sliced.__mode__ == sliced.sample.__mode__ == DataModuleMode.AS_MODEL_INPUT
+    assert len(sliced) == len(sliced.sample) == 1
+    assert sliced.sample.id is sliced.note is None
 
     missing = rebuilt.batch([{"sample": {"id": "b", "value": 3}}])
     result = jax.jit(lambda x: x)(missing)
@@ -132,7 +185,7 @@ def test_jax_keeps_explicit_static_values() -> None:
             return tuple(batch)
 
     class Sample(DataModule):
-        scale: BaseTransform[Any, int, int, Sequence[int]]
+        scale: BaseTransform[Any, int, int, Sequence[int], None]
         value: ScalarTransform
 
     dm = Sample(scale=Scale(), value=ScalarTransform())
@@ -146,6 +199,7 @@ def test_jax_keeps_explicit_static_values() -> None:
     for scale, value in [(2, 1), (2, 3), (4, 3)]:
         numpy.testing.assert_array_equal(scaled(dm.batch([{"scale": scale, "value": value}])), [scale * value])
     assert traces == [2, 4]
+    assert dm.model_inputs(dm.batch([{"scale": 2, "value": 1}])).scale is None
 
 
 def test_character_text_analyzer_round_trip() -> None:

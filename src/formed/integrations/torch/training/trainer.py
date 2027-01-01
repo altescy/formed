@@ -59,7 +59,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 
 from formed.common.ctxutils import cleanup_stack, closing
 from formed.common.rich import STDERR_CONSOLE
-from formed.common.training import default_model_inputs
+from formed.common.training import identity
 from formed.workflow import Metrics, WorkflowExecutionAborted, use_reporter, use_step_logger
 
 from ..context import use_device
@@ -117,8 +117,7 @@ class TorchTrainer(
     Args:
         train_dataloader: Data loader for training dataset.
         val_dataloader: Optional data loader for validation dataset.
-        batch_to_inputs: Optional conversion that overrides `batch.model_inputs()`.
-            If neither is defined, the model receives the complete batch.
+        batch_to_inputs: Optional conversion from the full batch to model inputs. Defaults to identity.
         engine: Training engine (defaults to `DefaultTorchTrainingEngine`).
         callbacks: Sequence of training callbacks.
         distributor: Device distributor (defaults to `SingleDeviceDistributor`).
@@ -153,7 +152,7 @@ class TorchTrainer(
         *,
         train_dataloader: IDataLoader[ItemT, BatchT],
         val_dataloader: Optional[IDataLoader[ItemT, BatchT]] = None,
-        batch_to_inputs: Callable[[BatchT], ModelInputT] = default_model_inputs,
+        batch_to_inputs: Callable[[BatchT], ModelInputT] = identity,
         engine: Optional[TorchTrainingEngine[ModelInputT, ModelOutputT, ModelParamsT]] = None,
         callbacks: Sequence[TorchTrainingCallback[BatchT, ModelOutputT]] = (),
         distributor: Optional[BaseDistributor] = None,

@@ -22,18 +22,18 @@
 
 ## Keeping metadata out of JIT compilation
 
-Define [`model_inputs` on the data module](../../guides/integrations/ml.md#batch-metadata-and-model-inputs)
-to select the fields needed by the model. `FlaxTrainer` and `flax::evaluate`
-apply it automatically. When the method selects only text and labels,
-changing example IDs cannot invalidate the compiled step. The evaluator
-can still read `batch.id`. An explicit `batch_to_inputs` overrides the method.
+Pass [`batch_to_inputs=datamodule.model_inputs`](../../guides/integrations/ml.md#batch-metadata-and-model-inputs)
+to `FlaxTrainer` and `flax::evaluate` to use `AsModelInput`. The converter
+sets metadata to `None` before sharding or tracing. Changing example IDs
+then leaves the compiled step reusable, while the evaluator can still
+read `batch.id`.
 
 When calling JAX directly, convert the batch outside the compiled function.
 
 ```python
 compiled_step = jax.jit(step)
 for batch in loader:
-    output = compiled_step(batch.model_inputs())
+    output = compiled_step(datamodule.model_inputs(batch))
     evaluator.update(batch, output)
 ```
 

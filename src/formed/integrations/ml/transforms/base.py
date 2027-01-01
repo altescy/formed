@@ -14,7 +14,7 @@ Key Components:
 Design Patterns:
     - Descriptor protocol for field access control
     - Generic type parameters for type safety
-    - Mode-based behavior (AsInstance, AsBatch, AsConverter)
+    - Mode-based behavior (AsInstance, AsBatch, AsModelInput, AsConverter)
     - Automatic JAX pytree registration for compatibility with jax.jit/jax.vmap
 
 Examples:
@@ -58,6 +58,7 @@ from ..types import (
     AsBatch,
     AsConverter,
     AsInstance,
+    AsModelInput,
     BatchT,
     BatchT_co,
     DataModuleMode,
@@ -68,6 +69,13 @@ from ..types import (
 logger = getLogger(__name__)
 
 
+# At runtime Python 3.13 treats a TypeVar default referring to BatchT_co
+# as an extra free parameter of subclasses such as LabelIndexer.
+if typing.TYPE_CHECKING:
+    _ModelInputT_co = TypeVar("_ModelInputT_co", covariant=True, default=BatchT_co)
+else:
+    _ModelInputT_co = TypeVar("_ModelInputT_co", covariant=True, default=Any)
+_FieldInputT = TypeVar("_FieldInputT")
 _S = TypeVar("_S", default=Any)
 _T = TypeVar("_T", default=Any)
 _T_co = TypeVar("_T_co", covariant=True)
@@ -192,7 +200,7 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
                 static = dict(values)
                 names = (name for name in keys if name not in static)
                 data = dict(zip(names, children, strict=True))
-                if mode == DataModuleMode.AS_BATCH:
+                if mode in (DataModuleMode.AS_BATCH, DataModuleMode.AS_MODEL_INPUT):
                     # A slice or a mapped device can change the leading dimension.
                     # Metadata-only batches have no array from which to infer it.
                     shapes = [x.shape for x in jax.tree_util.tree_leaves(data) if hasattr(x, "shape")]
@@ -307,7 +315,14 @@ class Extra(Generic[_BaseTransformT_co]):
 
     @overload
     def __get__(
-        self: "Extra[BaseTransform[Any, Any, Any, BatchT]]",
+        self: "Extra[BaseTransform[Any, Any, Any, Any, _FieldInputT]]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> _FieldInputT | None: ...
+
+    @overload
+    def __get__(
+        self: "Extra[BaseTransform[Any, Any, Any, BatchT, Any]]",
         instance: "DataModule[AsBatch]",
         owner: type["DataModule[AsBatch]"],
     ) -> BatchT | None: ...
@@ -418,7 +433,14 @@ class Param(Generic[_T_co]):
 
     @overload
     def __get__(
-        self: "Param[BaseTransform[Any, Any, Any, BatchT]]",
+        self: "Param[BaseTransform[Any, Any, Any, Any, _FieldInputT]]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> _FieldInputT: ...
+
+    @overload
+    def __get__(
+        self: "Param[BaseTransform[Any, Any, Any, BatchT, Any]]",
         instance: "DataModule[AsBatch]",
         owner: type["DataModule[AsBatch]"],
     ) -> BatchT: ...
@@ -456,7 +478,7 @@ class BaseTransformMeta(abc.ABCMeta):
 
 class BaseTransform(
     Registrable,
-    Generic[_S, _T, InstanceT_co, BatchT_co],
+    Generic[_S, _T, InstanceT_co, BatchT_co, _ModelInputT_co],
     abc.ABC,
     metaclass=BaseTransformMeta,
 ):
@@ -474,6 +496,7 @@ class BaseTransform(
         _T: Target data type after accessor is applied
         InstanceT_co: Instance representation type (covariant)
         BatchT_co: Batch representation type (covariant)
+        _ModelInputT_co: Model input type, defaulting to the batch type
 
     Attributes:
         accessor: Optional accessor to extract the relevant field from input data.
@@ -481,6 +504,8 @@ class BaseTransform(
 
     Class Attributes:
         __is_static__: If True, indicates the batched value is static for JAX.
+        __is_metadata__: If True, model_inputs replaces the value with None.
+            Declare None as the fifth BaseTransform type argument in this case.
         __process_parent__: If True, the accessor receives the entire parent object.
 
     Abstract Methods:
@@ -520,6 +545,7 @@ class BaseTransform(
     )
 
     __is_static__: ClassVar[bool] = False
+    __is_metadata__: ClassVar[bool] = False
     __process_parent__: ClassVar[bool] = False
 
     @abc.abstractmethod
@@ -588,7 +614,14 @@ class BaseTransform(
 
     @overload
     def __get__(
-        self: "BaseTransform[Any, Any, Any, BatchT_co]",
+        self: "BaseTransform[Any, Any, Any, Any, _ModelInputT_co]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> _ModelInputT_co: ...
+
+    @overload
+    def __get__(
+        self: "BaseTransform[Any, Any, Any, BatchT_co, Any]",
         instance: "DataModule[AsBatch]",
         owner: type["DataModule[AsBatch]"],
     ) -> BatchT_co: ...
@@ -740,6 +773,7 @@ class BaseTransform(
 
 _InstanceT = TypeVar("_InstanceT", bound="DataModule[AsInstance]", default=Any)
 _BatchT = TypeVar("_BatchT", bound="DataModule[AsBatch]", default=Any)
+_ModelInputT = TypeVar("_ModelInputT", bound="DataModule[AsModelInput]", default=Any)
 _DataModuleModeT_co = TypeVar("_DataModuleModeT_co", bound=DataModuleMode, covariant=True)
 
 
@@ -752,24 +786,26 @@ _UNAVAILABLE = _Unavailable()
 
 
 class DataModule(
-    BaseTransform[_T, _T, _InstanceT, _BatchT],
-    Generic[_DataModuleModeT_co, _T, _InstanceT, _BatchT],
+    BaseTransform[_T, _T, _InstanceT, _BatchT, _ModelInputT],
+    Generic[_DataModuleModeT_co, _T, _InstanceT, _BatchT, _ModelInputT],
 ):
     """Composable container for multiple data transformations with mode-based behavior.
 
-    DataModule orchestrates multiple BaseTransform fields and switches between three modes:
+    DataModule orchestrates multiple BaseTransform fields and switches between four modes:
     - AsConverter: Configuration mode, holds transform logic
     - AsInstance: Single data point after per-instance transformation
     - AsBatch: Multiple instances collated into batched tensors
+    - AsModelInput: Batched values with metadata removed
 
     This enables a single class definition to represent raw data, transformed instances,
     and batched tensors with full type safety.
 
     Type Parameters:
-        _DataModuleModeT_co: Current mode (AsConverter, AsInstance, or AsBatch)
+        _DataModuleModeT_co: Current mode (AsConverter, AsInstance, AsBatch, or AsModelInput)
         _T: Input data type
         _InstanceT: Instance mode type (self when mode=AsInstance)
         _BatchT: Batch mode type (self when mode=AsBatch)
+        _ModelInputT: Model input mode type (self when mode=AsModelInput)
 
     Field Types:
         - Regular fields: BaseTransform subclasses that transform data
@@ -1016,8 +1052,40 @@ class DataModule(
             return data
         return super()._get_input_value(data)
 
-    def __len__(self: "DataModule[AsBatch]") -> int:
-        assert self.__mode__ == DataModuleMode.AS_BATCH, "Length is only available in batch mode"
+    def model_inputs(self: "DataModule[AsConverter]", batch: _BatchT, /) -> _ModelInputT:
+        """Build model inputs from a complete batch without modifying its fields.
+
+        Nested data modules switch modes recursively. Metadata becomes None
+        and ordinary batched values (including arrays) are shared with the batch.
+        """
+        if self.__mode__ not in (None, DataModuleMode.AS_CONVERTER):
+            raise TypeError("model_inputs must be called on a converter")
+        if type(self) is not type(batch) or batch.__mode__ != DataModuleMode.AS_BATCH:
+            raise TypeError(f"Expected a batch of {type(self).__name__}")
+
+        transforms = self.__field_transforms__
+        for name in self.__get_extra_fields__().keys() - transforms.keys():
+            if getattr(batch, name) is not None:
+                raise ValueError(f"No transform configured for populated extra field {name!r}")
+
+        updates: dict[str, Any] = {}
+        for name, transform in transforms.items():
+            value = getattr(batch, name)
+            if transform.__is_metadata__:
+                updates[name] = None
+            elif isinstance(transform, DataModule) and value is not None:
+                updates[name] = transform.model_inputs(value)
+
+        inputs = dataclasses.replace(batch, **updates)
+        setattr(inputs, "__mode__", DataModuleMode.AS_MODEL_INPUT)
+        inputs._batch_size = batch._batch_size
+        inputs._static_fields = batch._static_fields
+        return cast(_ModelInputT, inputs)
+
+    def __len__(self: "DataModule[AsBatch | AsModelInput]") -> int:
+        assert self.__mode__ in (DataModuleMode.AS_BATCH, DataModuleMode.AS_MODEL_INPUT), (
+            "Length is only available for batches and model inputs"
+        )
         if self._batch_size is None:
             raise ValueError("Cannot determine batch size from missing or inconsistent leading dimensions")
         return self._batch_size

@@ -49,14 +49,15 @@ _T = TypeVar("_T", default=Any)
 @BaseTransform.register("metadata")
 class MetadataTransform(
     Generic[_S, _T],
-    BaseTransform[_S, _T, _T, Sequence[_T]],
+    BaseTransform[_S, _T, _T, Sequence[_T], None],
 ):
     """Pass-through transform for metadata fields.
 
     MetadataTransform does not modify data during instance transformation and
     simply collects values into a list during batching. This is useful for
     metadata like IDs, filenames, or other non-numerical information that should
-    be preserved but not transformed into tensors.
+    be preserved but not transformed into tensors. In AsModelInput mode the
+    field is always None, even when it is required in the original batch.
 
     Type Parameters:
         _S: Source data type before accessor
@@ -74,6 +75,7 @@ class MetadataTransform(
     """
 
     __is_static__ = True
+    __is_metadata__ = True
 
     def instance(self, value: _T, /) -> _T:
         return value

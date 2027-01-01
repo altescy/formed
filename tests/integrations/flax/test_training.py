@@ -1,6 +1,6 @@
 import dataclasses
 from pathlib import Path
-from typing import Generic, NamedTuple, Optional, cast
+from typing import Generic, Optional, cast
 
 import jax
 import numpy
@@ -43,7 +43,7 @@ from formed.integrations.ml import (
     TokenSequenceIndexer,
 )
 from formed.integrations.ml.metrics import Average, MeanSquaredError, MulticlassAccuracy
-from formed.integrations.ml.types import AsBatch, AsInstance, DataModuleModeT  # noqa: F401
+from formed.integrations.ml.types import AsBatch, AsInstance, AsModelInput, DataModuleModeT  # noqa: F401
 from formed.workflow import Metrics
 
 
@@ -213,22 +213,17 @@ def test_parallel_trainer_preserves_example_order_and_local_batch_size() -> None
 
 
 def test_model_inputs_exclude_ids_before_jit() -> None:
-    class Inputs(NamedTuple):
-        value: numpy.ndarray | jax.Array
-
-    class Batch(DataModule[DataModuleModeT, dict, "Batch[AsInstance]", "Batch[AsBatch]"]):
+    class Batch(DataModule[DataModuleModeT, dict, "Batch[AsInstance]", "Batch[AsBatch]", "Batch[AsModelInput]"]):
         id: MetadataTransform[dict, str]
         value: ScalarTransform
 
-        def model_inputs(self: "Batch[AsBatch]") -> Inputs:
-            return Inputs(self.value)
-
-    class Model(BaseFlaxModel[Inputs, RegressorOutput]):
-        def __init__(self) -> None:
+    class Model(BaseFlaxModel[Batch[AsModelInput], RegressorOutput]):
+        def __init__(self, dm: Batch) -> None:
+            self.dm = dm
             self.weight = nnx.Param(jax.numpy.array(1.0, dtype=jax.numpy.float32))
 
-        def __call__(self, inputs: Inputs, params: None = None) -> RegressorOutput:
-            assert isinstance(inputs, Inputs)
+        def __call__(self, inputs: Batch[AsModelInput], params: None = None) -> RegressorOutput:
+            assert inputs.id is None
             predictions = self.weight[...] * inputs.value
             return RegressorOutput(predictions, jax.numpy.square(predictions).mean())
 
@@ -263,16 +258,18 @@ def test_model_inputs_exclude_ids_before_jit() -> None:
         train_dataloader=loader,
         val_dataloader=loader,
         engine=Engine(),
+        batch_to_inputs=dm.model_inputs,
         callbacks=[EvaluationCallback(Evaluator())],
         max_epochs=1,
     )
     with use_rngs(42):
-        model = Model()
+        model = Model(dm)
         trainer.train(model, rows[:4], rows[4:])
         assert traces == ["train", "eval"]
         assert seen_ids == [str(i) for i in range(8)]
         seen_ids.clear()
-        evaluate_flax_model(model, Evaluator(), rows, loader, random_seed=42)
+        assert model.dm.batch(rows).id == [str(i) for i in range(8)]
+        evaluate_flax_model(model, Evaluator(), rows, loader, random_seed=42, batch_to_inputs=dm.model_inputs)
         assert seen_ids == [str(i) for i in range(8)]
 
 

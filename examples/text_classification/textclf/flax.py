@@ -3,9 +3,10 @@ from flax import nnx, struct
 
 import formed.integrations.flax as fl
 import formed.integrations.flax.modules as flm
+import formed.integrations.ml.types as mlt
 from formed.integrations.flax.types import IAnalyzedTextBatch
 
-from .datamodules import TextClassifierInput
+from .datamodules import TextClassificationDataModule
 
 
 @struct.dataclass
@@ -16,7 +17,7 @@ class FlaxClassifierOutput:
 
 
 @fl.BaseFlaxModel.register("textclf::flax_text_classifier")
-class FlaxTextClassifier(fl.BaseFlaxModel[TextClassifierInput, FlaxClassifierOutput]):
+class FlaxTextClassifier(fl.BaseFlaxModel[TextClassificationDataModule[mlt.AsModelInput], FlaxClassifierOutput]):
     def __init__(
         self,
         num_classes: int,
@@ -49,7 +50,7 @@ class FlaxTextClassifier(fl.BaseFlaxModel[TextClassifierInput, FlaxClassifierOut
 
     def __call__(
         self,
-        inputs: TextClassifierInput,
+        inputs: TextClassificationDataModule[mlt.AsModelInput],
         params: None = None,
     ) -> FlaxClassifierOutput:
         embeddings, mask = self._embedder(inputs.text)

@@ -49,11 +49,13 @@ class DataModuleMode(enum.Enum):
     AS_BATCH = enum.auto()
     AS_INSTANCE = enum.auto()
     AS_CONVERTER = enum.auto()
+    AS_MODEL_INPUT = enum.auto()
 
 
 AsBatch: TypeAlias = Literal[DataModuleMode.AS_BATCH]
 AsInstance: TypeAlias = Literal[DataModuleMode.AS_INSTANCE]
 AsConverter: TypeAlias = Literal[DataModuleMode.AS_CONVERTER]
+AsModelInput: TypeAlias = Literal[DataModuleMode.AS_MODEL_INPUT]
 
 DataModuleModeT = TypeVar("DataModuleModeT", bound=DataModuleMode, default="AsConverter")
 

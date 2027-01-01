@@ -3,16 +3,17 @@
 # pyright: reportUnnecessaryTypeIgnoreComment=error
 
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, Self, assert_type
 
+import numpy
 import torch
 
-from formed.common.training import default_model_inputs
 from formed.integrations import flax as fl
 from formed.integrations import ml
 from formed.integrations import torch as ft
+from formed.integrations.flax.workflow import evaluate_flax_model
 from formed.integrations.torch.utils import move_to_device
 from formed.integrations.torch.workflow import evaluate_torch_model, predict
 
@@ -24,11 +25,6 @@ class Inputs(NamedTuple):
 class Batch(NamedTuple):
     ids: list[str]
     values: torch.Tensor
-
-
-class AutoBatch(Batch):
-    def model_inputs(self) -> Inputs:
-        return Inputs(self.values)
 
 
 def collate(items: Sequence[int]) -> Batch:
@@ -66,42 +62,31 @@ class Evaluator:
         return self
 
 
-def test_model_inputs_uses_bound_callable() -> None:
-    @dataclass
-    class WithConverter:
-        model_inputs: Callable[[], int]
+def test_default_passes_through_batches_even_with_a_model_inputs_method() -> None:
+    class FullBatch(Batch):
+        def model_inputs(self) -> Inputs:
+            raise AssertionError("Conversion must be explicit")
 
-    class WithProperty:
-        @property
-        def model_inputs(self) -> Callable[[], int]:
-            return lambda: 2
+    class FullModel(ft.BaseTorchModel[FullBatch, torch.Tensor]):
+        def forward(self, inputs: FullBatch, params: None = None) -> torch.Tensor:
+            assert inputs.ids == ["1", "2"]
+            return inputs.values
 
-    from_field = default_model_inputs(WithConverter(lambda: 1))
-    from_property = default_model_inputs(WithProperty())
-    assert_type(from_field, int)
-    assert_type(from_property, int)
-    assert (from_field, from_property) == (1, 2)
+    def collate_full(items: Sequence[int]) -> FullBatch:
+        return FullBatch(*collate(items))
 
-
-def test_model_inputs_data_field_is_not_a_converter() -> None:
-    @dataclass
-    class Record:
-        model_inputs: str = "metadata"
-
-    record = Record()
-    assert default_model_inputs(record) is record
+    loader = ml.DataLoader(ml.BasicBatchSampler(batch_size=2), collate_full)
+    assert list(predict([1, 2], loader, FullModel(), lambda batch, output: output.tolist(), device="cpu")) == [1, 2]
 
 
 def test_torch_projection_preserves_batches_for_metrics_and_predictions() -> None:
-    def collate_auto(items: Sequence[int]) -> AutoBatch:
-        return AutoBatch(*collate(items))
-
-    loader = ml.DataLoader(ml.BasicBatchSampler(batch_size=2), collate_auto)
+    loader = ml.DataLoader(ml.BasicBatchSampler(batch_size=2), collate)
     evaluator = Evaluator()
     model = Model()
     trainer = ft.TorchTrainer(
         train_dataloader=loader,
         val_dataloader=loader,
+        batch_to_inputs=project,
         engine=ft.DefaultTorchTrainingEngine(optimizer=lambda params: torch.optim.SGD(params, lr=0.01)),
         callbacks=[ft.EvaluationCallback(evaluator)],
         distributor=ft.SingleDeviceDistributor("cpu"),
@@ -110,13 +95,13 @@ def test_torch_projection_preserves_batches_for_metrics_and_predictions() -> Non
     trainer.train(model, [1, 2], [3, 4])
     assert evaluator.ids == ["1", "2", "3", "4"]
     evaluator.ids.clear()
-    evaluate_torch_model(model, evaluator, [5, 6], loader, device="cpu")
+    evaluate_torch_model(model, evaluator, [5, 6], loader, batch_to_inputs=project, device="cpu")
     assert evaluator.ids == ["5", "6"]
-    predictions = predict([7, 8], loader, model, lambda batch, output: batch.ids, device="cpu")
+    predictions = predict([7, 8], loader, model, lambda batch, output: batch.ids, batch_to_inputs=project, device="cpu")
     assert list(predictions) == ["7", "8"]
 
     # An explicit conversion replaces the default, receiving the original batch.
-    def override(batch: AutoBatch) -> Inputs:
+    def override(batch: Batch) -> Inputs:
         assert batch.ids == ["9", "10"]
         return Inputs(batch.values * 0)
 
@@ -163,18 +148,20 @@ def test_device_transfer_does_not_mutate_shared_batch() -> None:
 
 
 if TYPE_CHECKING:
-    from formed.integrations.ml.types import AsBatch, AsInstance, DataModuleModeT
+    from formed.integrations.flax.types import IEvaluator
+    from formed.integrations.ml.types import AsBatch, AsInstance, AsModelInput, DataModuleModeT
 
-    class Samples(ml.DataModule[DataModuleModeT, dict[str, str], "Samples[AsInstance]", "Samples[AsBatch]"]):
+    class Samples(
+        ml.DataModule[DataModuleModeT, dict, "Samples[AsInstance]", "Samples[AsBatch]", "Samples[AsModelInput]"]
+    ):
         id: ml.MetadataTransform[Any, str]
+        text: ml.Tokenizer
         note: ml.Extra[ml.MetadataTransform[Any, str]] = ml.Extra.default()
-
-        def model_inputs(self: "Samples[AsBatch]") -> Inputs:
-            return Inputs(torch.arange(len(self)))
+        label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()
 
     def check_metadata(dm: Samples) -> None:
         assert_type(dm.note, ml.MetadataTransform[Any, str] | None)
-        instance = dm.instance({"id": "a"})
+        instance = dm.instance({"id": "a", "text": "Hello"})
         assert_type(instance, Samples[AsInstance])
         assert_type(instance.id, str)
         assert_type(instance.note, str | None)
@@ -182,27 +169,60 @@ if TYPE_CHECKING:
         assert_type(batch, Samples[AsBatch])
         assert_type(batch.id, Sequence[str])
         assert_type(batch.note, Sequence[str] | None)
-        assert_type(batch.model_inputs(), Inputs)
-        assert_type(default_model_inputs(batch), Inputs)
-        instance.model_inputs()  # pyright: ignore[reportAttributeAccessIssue]
+        assert_type(batch.text, ml.Tokenizer[AsBatch])
+        inputs = dm.model_inputs(batch)
+        assert_type(inputs, Samples[AsModelInput])
+        assert_type(inputs.id, None)
+        assert_type(inputs.note, None)
+        assert_type(inputs.text, ml.Tokenizer[AsModelInput])
+        assert_type(inputs.text.surfaces.ids, numpy.ndarray)
+        assert_type(inputs.label, numpy.ndarray | None)
+        assert_type(len(inputs), int)
+        inputs.id[0]  # pyright: ignore[reportOptionalSubscript]
+        dm.model_inputs(instance)  # pyright: ignore[reportArgumentType]
+        dm.model_inputs(inputs)  # pyright: ignore[reportArgumentType]
+        batch.model_inputs(batch)  # pyright: ignore[reportAttributeAccessIssue]
 
-    def check_default(
-        loader: ml.DataLoader[dict[str, str], Samples[AsBatch]],
-        auto_loader: ml.DataLoader[int, AutoBatch],
-        flax_model: fl.BaseFlaxModel[Inputs, int],
-        full_batch_model: fl.BaseFlaxModel[Samples[AsBatch], int],
-        torch_model: Model,
+    def check_modes(
+        dm: Samples,
+        loader: ml.DataLoader[int, Samples[AsBatch]],
+        flax_model: fl.BaseFlaxModel[Samples[AsModelInput], int],
+        torch_model: ft.BaseTorchModel[Samples[AsModelInput], int],
+        raw_flax: fl.BaseFlaxModel[Samples[AsBatch], int],
+        raw_torch: ft.BaseTorchModel[Samples[AsBatch], int],
+        evaluator: IEvaluator[Samples[AsBatch], int],
     ) -> None:
-        trainer = fl.FlaxTrainer(train_dataloader=loader)
-        assert_type(trainer, fl.FlaxTrainer[dict[str, str], Samples[AsBatch], Inputs, Any, None])
-        trainer.train(flax_model, [])
-        trainer.train(full_batch_model, [])  # pyright: ignore[reportArgumentType]
-        full_batch = fl.FlaxTrainer(train_dataloader=loader, batch_to_inputs=lambda batch: batch)
-        full_batch.train(full_batch_model, [])
-        torch_trainer = ft.TorchTrainer(train_dataloader=auto_loader)
-        assert_type(torch_trainer, ft.TorchTrainer[int, AutoBatch, Inputs, Any, None])
+        flax = fl.FlaxTrainer(train_dataloader=loader, batch_to_inputs=dm.model_inputs)
+        torch_trainer = ft.TorchTrainer(train_dataloader=loader, batch_to_inputs=dm.model_inputs)
+        assert_type(flax, fl.FlaxTrainer[int, Samples[AsBatch], Samples[AsModelInput], Any, None])
+        assert_type(torch_trainer, ft.TorchTrainer[int, Samples[AsBatch], Samples[AsModelInput], Any, None])
+        flax.train(flax_model, [1])
         torch_trainer.train(torch_model, [1])
-        evaluate_torch_model(torch_model, Evaluator(), [1], auto_loader)
+        flax.train(raw_flax, [1])  # pyright: ignore[reportArgumentType]
+        torch_trainer.train(raw_torch, [1])  # pyright: ignore[reportArgumentType]
+        fl.FlaxTrainer(train_dataloader=loader).train(raw_flax, [1])
+        ft.TorchTrainer(train_dataloader=loader).train(raw_torch, [1])
+        fl.FlaxTrainer(train_dataloader=loader).train(flax_model, [1])  # pyright: ignore[reportArgumentType]
+        ft.TorchTrainer(train_dataloader=loader).train(torch_model, [1])  # pyright: ignore[reportArgumentType]
+
+        evaluate_flax_model(flax_model, evaluator, [1], loader, batch_to_inputs=dm.model_inputs)
+        evaluate_torch_model(torch_model, evaluator, [1], loader, batch_to_inputs=dm.model_inputs)
+        evaluate_flax_model(flax_model, evaluator, [1], loader)  # pyright: ignore[reportArgumentType]
+        evaluate_torch_model(torch_model, evaluator, [1], loader)  # pyright: ignore[reportArgumentType]
+        evaluate_flax_model(
+            raw_flax,
+            evaluator,
+            [1],
+            loader,
+            batch_to_inputs=dm.model_inputs,  # pyright: ignore[reportArgumentType]
+        )
+        evaluate_torch_model(
+            raw_torch,
+            evaluator,
+            [1],
+            loader,
+            batch_to_inputs=dm.model_inputs,  # pyright: ignore[reportArgumentType]
+        )
 
     # CI checks these with Pyright. An expected error disappearing also fails the test.
     def check_types(
@@ -210,6 +230,7 @@ if TYPE_CHECKING:
         flax_model: fl.BaseFlaxModel[Inputs, int],
         torch_model: Model,
         batch: Batch,
+        evaluator: IEvaluator[Batch, int],
     ) -> None:
         assert_type(batch.ids, list[str])
         assert_type(project(batch), Inputs)
@@ -231,3 +252,8 @@ if TYPE_CHECKING:
         fl.FlaxTrainer(train_dataloader=loader).train(flax_model, [1])  # pyright: ignore[reportArgumentType]
         ft.EvaluationCallback[Inputs, dict[str, torch.Tensor]](Evaluator())  # pyright: ignore[reportArgumentType]
         evaluate_torch_model(torch_model, Evaluator(), [1], loader)  # pyright: ignore[reportArgumentType]
+        evaluate_flax_model(flax_model, evaluator, [1], loader)  # pyright: ignore[reportArgumentType]
+        predict([1], loader, torch_model, lambda b, o: b.ids)  # pyright: ignore[reportArgumentType]
+        evaluate_flax_model(flax_model, evaluator, [1], loader, batch_to_inputs=project)
+        evaluate_torch_model(torch_model, Evaluator(), [1], loader, batch_to_inputs=project)
+        predict([1], loader, torch_model, lambda b, o: b.ids, batch_to_inputs=project)

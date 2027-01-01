@@ -40,7 +40,7 @@ from typing_extensions import TypeVar
 
 from formed.common.ctxutils import closing
 from formed.common.rich import progress
-from formed.common.training import default_model_inputs
+from formed.common.training import identity
 from formed.workflow import Format, Metrics, WorkflowStepArgFlag, step, use_step_logger
 from formed.workflow.colt import COLT_BUILDER, COLT_TYPEKEY
 from formed.workflow.utils import WorkflowJSONDecoder, WorkflowJSONEncoder
@@ -162,7 +162,7 @@ def evaluate_torch_model(
     random_seed: int | None = None,
     device: Annotated[str | torch.device | None, WorkflowStepArgFlag.IGNORE] = None,
     *,
-    batch_to_inputs: Callable[[BatchT], ModelInputT] = default_model_inputs,
+    batch_to_inputs: Callable[[BatchT], ModelInputT] = identity,
 ) -> Metrics:
     """Evaluate a PyTorch model on a dataset using the provided evaluator.
 
@@ -175,8 +175,7 @@ def evaluate_torch_model(
         evaluator: Evaluator to compute metrics.
         dataset: Dataset items for evaluation.
         dataloader: DataLoader that collates items into complete batches.
-        batch_to_inputs: Optional conversion that overrides `batch.model_inputs()`.
-            If neither is defined, the model receives the complete batch.
+        batch_to_inputs: Optional conversion from the full batch to model inputs. Defaults to identity.
         params: Optional model parameters to use for evaluation.
         random_seed: Optional random seed for reproducibility.
         device: Optional device (e.g., `"cpu"`, `"cuda"`) to run evaluation on.
@@ -239,7 +238,7 @@ def predict(
     device: Annotated[str | torch.device | None, WorkflowStepArgFlag.IGNORE] = None,
     random_seed: int | None = None,
     *,
-    batch_to_inputs: Callable[[BatchT], ModelInputT] = default_model_inputs,
+    batch_to_inputs: Callable[[BatchT], ModelInputT] = identity,
 ) -> Iterator[_ResultT]:
     """Generate predictions on a dataset using a PyTorch model.
 
@@ -251,8 +250,7 @@ def predict(
         dataloader: DataLoader that collates items into complete batches.
         model: PyTorch model to use for prediction.
         postprocessor: Function to convert model outputs to final results.
-        batch_to_inputs: Optional conversion that overrides `batch.model_inputs()`.
-            If neither is defined, the model receives the complete batch.
+        batch_to_inputs: Optional conversion from the full batch to model inputs. Defaults to identity.
         params: Optional model parameters to use for prediction.
         device: Optional device (e.g., `"cpu"`, `"cuda"`) to run prediction on.
         random_seed: Optional random seed for reproducibility.

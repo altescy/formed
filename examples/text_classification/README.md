@@ -120,8 +120,8 @@ same tracking URI, database and `mlruns/` directory when resuming.
 Start with `search.jsonnet` to see what Optuna samples, scores and prunes.
 Open the adjacent `workflow.jsonnet` to see how each trial trains and
 evaluates the model. Each workflow reuses its toy model and data setup.
-Both backends automatically call `batch.model_inputs()` during training
-and evaluation. Evaluators can access example IDs, while the Flax
+Both workflows use `datamodule.model_inputs` for training and evaluation.
+Evaluators can access example IDs, while the Flax
 training step can reuse its compiled code when only the IDs change.
 
 | Experiment | Search | Trial workflow | Toy definitions |
@@ -282,17 +282,16 @@ All steps are automatically cached based on their fingerprints (source code + pa
 ## Data Module
 
 [`TextClassificationDataModule`](textclf/datamodules.py) collates text,
-optional IDs and optional labels into a complete batch. Its `model_inputs`
-method selects the two fields consumed by both classifiers.
+optional IDs and optional labels into a complete batch. Both classifiers
+accept `TextClassificationDataModule[mlt.AsModelInput]`. The workflows set
+`batch_to_inputs: ref('datamodule.model_inputs')` to convert the batch before
+calling the model.
 
 ```python
-class TextClassifierInput(NamedTuple):
-    text: ml.Tokenizer[mlt.AsBatch]
-    label: numpy.ndarray | None
-
-# Inside TextClassificationDataModule
-def model_inputs(self: "TextClassificationDataModule[mlt.AsBatch]") -> TextClassifierInput:
-    return TextClassifierInput(self.text, self.label)
+batch = datamodule.batch(instances)
+inputs = datamodule.model_inputs(batch)
+assert inputs.id is None
+assert inputs.text.surfaces.ids is batch.text.surfaces.ids
 ```
 
 **Features:**

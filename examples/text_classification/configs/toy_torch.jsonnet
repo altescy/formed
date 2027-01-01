@@ -65,6 +65,7 @@ local evaluator = {
         dropout: 0.1,
       },
       trainer: {
+        batch_to_inputs: ref('datamodule.model_inputs'),
         train_dataloader: {
           type: 'formed.integrations.ml:DataLoader',
           sampler: { type: 'basic', batch_size: 32, drop_last: true },
@@ -93,6 +94,7 @@ local evaluator = {
     },
     test_metrics: {
       type: 'torch::evaluate',
+      batch_to_inputs: ref('datamodule.model_inputs'),
       model: ref('model'),
       evaluator: evaluator,
       dataset: ref('test_dataset'),

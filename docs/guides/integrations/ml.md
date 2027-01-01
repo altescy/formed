@@ -104,58 +104,51 @@ This allows transforms to work with complex nested data structures without modif
 
 ### Type System
 
-DataModule has three modes that control field types and behavior:
+A single DataModule class describes four views of the same fields.
 
-- **`AsConverter`**: Data transformation mode providing `instance()` and `batch()` methods
-  - This is the default mode when you create a DataModule instance
-  - Provides methods for transforming data
-- **`AsInstance`**: Data container mode for pre-batch data
-  - `instance()` returns `DataModule[AsInstance]`
-  - Represents individual examples ready for batching
-- **`AsBatch`**: Data container mode for batched data
-  - `batch()` returns `DataModule[AsBatch]`
-  - Represents batched data ready for model input
+| Mode | How to obtain it | Fields |
+| --- | --- | --- |
+| `AsConverter` | Construct the data module | Configured transforms |
+| `AsInstance` | `datamodule.instance(example)` | Values for a single example |
+| `AsBatch` | `datamodule.batch(instances)` | Batched values including metadata |
+| `AsModelInput` | `datamodule.model_inputs(batch)` | Batched values with metadata set to `None` |
 
-Proper type annotations allow type checkers to track types across transformation stages:
+Declare the return types for each conversion on the data module. The base
+class supplies all three methods.
 
 ```python
-from typing import Any, NamedTuple
-
-import numpy
+from typing import Any
 
 from formed.integrations import ml
 from formed.integrations.ml import types as mlt
 
-class TextClassifierInput(NamedTuple):
-    text: ml.Tokenizer[mlt.AsBatch]
-    label: numpy.ndarray | None
-
 class TextClassificationDataModule(
     ml.DataModule[
-        mlt.DataModuleModeT,                                # DataModule mode
-        dict[str, Any],                                    # Type accepted by instance()
-        "TextClassificationDataModule[mlt.AsInstance]",     # Type returned by instance() / accepted by batch()
-        "TextClassificationDataModule[mlt.AsBatch]",        # Type returned by batch()
+        mlt.DataModuleModeT,
+        dict[str, Any],
+        "TextClassificationDataModule[mlt.AsInstance]",
+        "TextClassificationDataModule[mlt.AsBatch]",
+        "TextClassificationDataModule[mlt.AsModelInput]",
     ]
 ):
     id: ml.MetadataTransform[Any, str]
     text: ml.Tokenizer
     label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()
 
-    def model_inputs(self: "TextClassificationDataModule[mlt.AsBatch]") -> TextClassifierInput:
-        return TextClassifierInput(self.text, self.label)
 
-...
+datamodule = TextClassificationDataModule(
+    id=ml.MetadataTransform(), text=ml.Tokenizer(), label=ml.LabelIndexer()
+)
+with datamodule.train():
+    instance = datamodule.instance({"id": "1", "text": "Hello", "label": "greeting"})
 
-datamodule = TextClassificationDataModule(...)
-datamodule.text.surfaces      # Type checker recognizes this as TokenSequenceIndexer
-datamodule.text.surfaces.ids  # Type error!
-
-batch = datamodule.batch(instances)
-batch.text.surfaces     # Now recognized as IDSequenceBatch
-batch.text.surfaces.ids # OK: numpy.ndarray
-batch.id                # Sequence[str]
-batch.model_inputs()    # TextClassifierInput
+batch = datamodule.batch([instance])
+inputs = datamodule.model_inputs(batch)
+batch.id                  # Sequence[str]
+inputs.id                 # None
+inputs.text               # Tokenizer[AsModelInput]
+inputs.text.surfaces.ids  # numpy.ndarray
+inputs.label              # numpy.ndarray | None
 ```
 
 ### Special Field Types
@@ -182,32 +175,42 @@ A batch can contain more information than the model needs. For example,
 and a `Sequence[str]` on the batch. Use `ml.Extra` only when the value can
 actually be absent.
 
-Define a zero-argument instance method `model_inputs` on the batch, as in
-the example above. This follows the `SupportsModelInputs` protocol in
-`formed.common.training`. To use a standalone function that takes the batch
-as its argument, pass it explicitly as `batch_to_inputs`.
-Annotating `self` with `AsBatch` lets the type checker catch calls on the
-converter or a single instance. Use the method's return type
-(`TextClassifierInput` here) as the first type argument of `BaseFlaxModel`
-or `BaseTorchModel`.
+Call `datamodule.model_inputs(batch)` on the converter that built the batch.
+It creates a new container and recursively converts nested data modules.
+Arrays are shared with the original batch. A `MetadataTransform` field has
+both type and value `None` in model input mode. Other transforms keep their
+batched values, including static values used by the model.
 
-Both trainers, standalone evaluation steps and Torch prediction call
-`batch.model_inputs()` automatically before sharding or device transfer.
-Evaluators and prediction postprocessors still receive the original batch,
-including its IDs. No extra workflow configuration is needed.
+For a custom metadata transform, inherit from `MetadataTransform` to
+get both the runtime behavior and the field type. If you implement one
+directly, set `__is_metadata__ = True` and declare `None` as the fifth
+`BaseTransform` type argument. The default for that argument is the batch
+type. The separate `__is_static__` flag controls how JAX handles the field.
 
-If the batch has no `model_inputs` method, the model receives the full
-batch. To override either behavior for a particular model, pass a
-`batch_to_inputs` callable. It receives the original batch and replaces
-the automatic conversion.
+Torch and Flax pass the full batch to the model by default. To use the
+metadata-free view, annotate the model input as
+`TextClassificationDataModule[mlt.AsModelInput]` and pass the same callable
+to the trainer and any standalone evaluation or prediction step.
 
-Both trainers use the type parameter order
-`[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]`. Let Pyright
-infer the input type from the data loader when possible. If you specify
-it yourself, use the return type of `model_inputs`. Pyright can also accept
-the full batch type in an explicit annotation or a standalone evaluation
-call, even when the method exists. To actually pass the full batch in that
-case, use `batch_to_inputs=lambda batch: batch`.
+```python
+from formed.integrations import flax as fl
+
+trainer = fl.FlaxTrainer(
+    train_dataloader=loader,
+    batch_to_inputs=datamodule.model_inputs,
+)
+```
+
+In a workflow, use `batch_to_inputs: ref('datamodule.model_inputs')`.
+The trainer applies the conversion during both training and validation.
+Evaluators and prediction postprocessors receive the original batch, so
+they can still access example IDs.
+
+A custom `Callable[[BatchT], ModelInputT]` can convert any batch type to
+the input expected by a model. Both trainers use the type parameter order
+`[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]`. Pyright infers
+the model input type from the callable, or from the batch type when the
+callable is omitted.
 
 See [Flax and JIT compilation](../../reference/integrations/flax.md#keeping-metadata-out-of-jit-compilation)
 for the effect on compilation.
