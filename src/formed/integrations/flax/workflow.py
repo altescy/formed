@@ -27,7 +27,7 @@ Examples:
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -44,8 +44,8 @@ from formed.workflow.utils import WorkflowJSONDecoder, WorkflowJSONEncoder
 
 from .model import BaseFlaxModel
 from .random import use_rngs
-from .training import FlaxTrainer
-from .types import IDataLoader, IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
+from .training.trainer import FlaxTrainer, _identity
+from .types import BatchT, IDataLoader, IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
 
 
 @Format.register("flax::model")
@@ -138,11 +138,13 @@ def train_flax_model(
 @step("flax::evaluate", format="json")
 def evaluate_flax_model(
     model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
-    evaluator: IEvaluator[ModelInputT, ModelOutputT],
+    evaluator: IEvaluator[BatchT, ModelOutputT],
     dataset: list[ItemT],
-    dataloader: IDataLoader[ItemT, ModelInputT],
+    dataloader: IDataLoader[ItemT, BatchT],
     params: ModelParamsT | None = None,
     random_seed: int | None = None,
+    *,
+    batch_to_inputs: Callable[[BatchT], ModelInputT] = _identity,
 ) -> Metrics:
     """Evaluate a Flax model on a dataset using the provided evaluator.
 
@@ -150,7 +152,8 @@ def evaluate_flax_model(
         model: Flax model to evaluate.
         evaluator: Evaluator to compute metrics.
         dataset: Dataset items for evaluation.
-        dataloader: DataLoader to convert items to model inputs.
+        dataloader: DataLoader that collates items into complete batches.
+        batch_to_inputs: Optional conversion from the full batch to model inputs. Defaults to identity.
         params: Optional model parameters to use for evaluation.
 
     Returns:
@@ -167,9 +170,9 @@ def evaluate_flax_model(
             closing(dataloader(dataset)) as loader,
             progress(loader, desc="Evaluating model") as iterator,
         ):
-            for inputs in iterator:
-                output = model(inputs, params)
-                evaluator.update(inputs, output)
+            for batch in iterator:
+                output = model(batch_to_inputs(batch), params)
+                evaluator.update(batch, output)
 
         metrics = evaluator.compute()
         logger.info("Evaluation metrics: %s", ", ".join(f"{k}={v:.4f}" for k, v in metrics.items()))

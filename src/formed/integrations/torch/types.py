@@ -14,6 +14,7 @@ Key Protocols:
     - IAnalyzedTextBatch: Protocol for analyzed text with multiple features
 
 Type Variables:
+    - BatchT: Complete batch produced by the data loader
     - ModelInputT/ModelOutputT: Model input/output types
     - TensorCompatible: Union of numpy.ndarray and torch.Tensor
     - ItemT: Generic dataset item type
@@ -94,11 +95,12 @@ class IGradScaler(Protocol):
 
 TensorCompatible: TypeAlias = Union[numpy.ndarray, torch.Tensor, Sequence[float]]
 TensorCompatibleT = TypeVar("TensorCompatibleT", bound=TensorCompatible)
+BatchT = TypeVar("BatchT", default=Any)
 ItemT = TypeVar("ItemT", default=Any)
 ItemT_contra = TypeVar("ItemT_contra", contravariant=True, default=Any)
 ModelInputT = TypeVar("ModelInputT", default=Any)
-ModelInputT_co = TypeVar("ModelInputT_co", covariant=True, default=Any)
-ModelInputT_contra = TypeVar("ModelInputT_contra", contravariant=True, default=Any)
+BatchT_co = TypeVar("BatchT_co", covariant=True, default=Any)
+BatchT_contra = TypeVar("BatchT_contra", contravariant=True, default=Any)
 ModelOutputT = TypeVar("ModelOutputT", default=Any)
 ModelOutputT_contra = TypeVar("ModelOutputT_contra", contravariant=True, default=Any)
 ModelParamsT = TypeVar("ModelParamsT", default=None)
@@ -109,65 +111,65 @@ LRSchedulerFactory: TypeAlias = Union[Lazy[ILRScheduler], ILRScheduler, Callable
 
 
 @runtime_checkable
-class IBatchIterator(Protocol[ModelInputT_co]):
+class IBatchIterator(Protocol[BatchT_co]):
     """Protocol for batch iterators.
 
     Type Parameters:
-        ModelInputT_co: Covariant type of model input batches.
+        BatchT_co: Covariant type of collated batches.
 
     """
 
-    def __iter__(self) -> Iterator[ModelInputT_co]: ...
+    def __iter__(self) -> Iterator[BatchT_co]: ...
     def __len__(self) -> int: ...
 
 
 @runtime_checkable
-class IDataLoader(Protocol[ItemT_contra, ModelInputT_co]):
+class IDataLoader(Protocol[ItemT_contra, BatchT_co]):
     """Protocol for data loader functions.
 
-    A data loader transforms a sequence of items into batched model inputs.
+    A data loader transforms a sequence of items into batches.
 
     Type Parameters:
         ItemT_contra: Contravariant type of dataset items.
-        ModelInputT_co: Covariant type of model input batches.
+        BatchT_co: Covariant type of collated batches.
 
     """
 
-    def __call__(self, data: Sequence[ItemT_contra]) -> IBatchIterator[ModelInputT_co]: ...
+    def __call__(self, data: Sequence[ItemT_contra]) -> IBatchIterator[BatchT_co]: ...
 
 
 @runtime_checkable
-class IStreamingDataLoader(Protocol[ItemT_contra, ModelInputT_co]):
+class IStreamingDataLoader(Protocol[ItemT_contra, BatchT_co]):
     """Protocol for streaming data loader functions.
 
-    A streaming data loader transforms an iterable of items into an iterable of batched model inputs.
+    A streaming data loader transforms an iterable of items into an iterable of batches.
 
     Type Parameters:
         ItemT_contra: Contravariant type of dataset items.
-        ModelInputT_co: Covariant type of model input batches.
+        BatchT_co: Covariant type of collated batches.
 
     """
 
-    def __call__(self, data: Iterable[ItemT_contra]) -> Iterable[ModelInputT_co]: ...
+    def __call__(self, data: Iterable[ItemT_contra]) -> Iterable[BatchT_co]: ...
 
 
 @runtime_checkable
-class IEvaluator(Protocol[ModelInputT_contra, ModelOutputT_contra]):
+class IEvaluator(Protocol[BatchT_contra, ModelOutputT_contra]):
     """Protocol for metric evaluators.
 
     Evaluators accumulate predictions and compute metrics over batches.
 
     Type Parameters:
-        ModelInputT_contra: Contravariant type of model inputs.
+        BatchT_contra: Contravariant type of collated batches.
         ModelOutputT_contra: Contravariant type of model outputs.
 
     """
 
-    def update(self, inputs: ModelInputT_contra, output: ModelOutputT_contra, /) -> None:
+    def update(self, inputs: BatchT_contra, output: ModelOutputT_contra, /) -> None:
         """Update internal state with a batch of predictions.
 
         Args:
-            inputs: Model inputs for the batch.
+            inputs: Original batch from the data loader.
             output: Model predictions for the batch.
 
         """

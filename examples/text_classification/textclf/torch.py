@@ -5,6 +5,7 @@ import torch
 import formed.integrations.ml.types as mlt
 import formed.integrations.torch as ft
 import formed.integrations.torch.modules as ftm
+from formed.integrations.torch.modules.embedders import IAnalyzedTextBatch
 
 from .datamodules import TextClassificationDataModule
 
@@ -17,11 +18,11 @@ class TorchClassifierOutput:
 
 
 @ft.BaseTorchModel.register("textclf::torch_text_classifier")
-class TextClassifier(ft.BaseTorchModel[TextClassificationDataModule[mlt.AsBatch], TorchClassifierOutput]):
+class TextClassifier(ft.BaseTorchModel[TextClassificationDataModule[mlt.AsModelInput], TorchClassifierOutput]):
     def __init__(
         self,
         num_classes: int,
-        embedder: ftm.BaseEmbedder,
+        embedder: ftm.BaseEmbedder[IAnalyzedTextBatch],
         vectorizer: ftm.BaseSequenceVectorizer,
         encoder: ftm.BaseSequenceEncoder | None = None,
         feedforward: ftm.FeedForward | None = None,
@@ -52,7 +53,7 @@ class TextClassifier(ft.BaseTorchModel[TextClassificationDataModule[mlt.AsBatch]
 
     def forward(
         self,
-        inputs: TextClassificationDataModule[mlt.AsBatch],
+        inputs: TextClassificationDataModule[mlt.AsModelInput],
         params: None = None,
     ) -> TorchClassifierOutput:
         del params

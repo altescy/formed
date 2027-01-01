@@ -1,6 +1,6 @@
 import dataclasses
 from pathlib import Path
-from typing import Generic, Optional, cast
+from typing import Generic, Optional, assert_type, cast
 
 import jax
 import numpy
@@ -11,6 +11,8 @@ from typing_extensions import Self
 
 from formed.integrations.flax import (
     BaseFlaxModel,
+    DataParallelDistributor,
+    DefaultFlaxTrainingEngine,
     EarlyStoppingCallback,
     EvaluationCallback,
     FlaxTrainer,
@@ -34,13 +36,14 @@ from formed.integrations.ml import (
     DataModule,
     Extra,
     LabelIndexer,
+    MetadataTransform,
     ScalarTransform,
     TensorTransform,
     Tokenizer,
     TokenSequenceIndexer,
 )
 from formed.integrations.ml.metrics import Average, MeanSquaredError, MulticlassAccuracy
-from formed.integrations.ml.types import AsBatch, AsInstance, DataModuleModeT  # noqa: F401
+from formed.integrations.ml.types import AsBatch, AsInstance, AsModelInput, DataModuleModeT  # noqa: F401
 from formed.workflow import Metrics
 
 
@@ -115,6 +118,178 @@ def regression_dataset() -> list[RegressionExample]:
     y = X @ weights + bias + rng.normal(scale=0.1, size=(num_samples,))
 
     return [RegressionExample(features=X[i], target=y[i]) for i in range(num_samples)]
+
+
+def test_jit_preserves_model_datamodule_metadata_transform() -> None:
+    class WithMetadata(DataModule):
+        id: Extra[MetadataTransform] = Extra.default()
+        value: ScalarTransform
+
+    class Model(nnx.Module):
+        def __init__(self) -> None:
+            self.datamodule = WithMetadata(id=MetadataTransform(accessor="key"), value=ScalarTransform())
+
+    @nnx.jit
+    def predict(model, batch):
+        assert batch.id is not None
+        return batch.value + len(batch)
+
+    model = Model()
+    for i in range(2):
+        batch = model.datamodule.batch([{"key": str(i), "value": i}])
+        assert batch.id == [str(i)]
+        numpy.testing.assert_array_equal(predict(model, batch), [i + 1])
+        assert isinstance(model.datamodule.id, MetadataTransform)
+
+
+def test_jit_preserves_fitted_converters_on_the_model() -> None:
+    class Dataset(DataModule[DataModuleModeT, dict[str, str], "Dataset[AsInstance]", "Dataset[AsBatch]"]):
+        label: LabelIndexer
+
+    class Model(nnx.Module):
+        def __init__(self, labels: list[str]) -> None:
+            self.dm = Dataset(label=LabelIndexer())
+            with self.dm.train():
+                for label in labels:
+                    self.dm.instance({"label": label})
+
+    @nnx.jit
+    def step(model, x):
+        return x + 1
+
+    # Equal label vocabularies can have different fitted statistics.
+    for labels in (["a", "b", "a"], ["a", "b", "b"]):
+        model = Model(labels)
+        counts = model.dm.label.occurrences.copy()
+        distribution = model.dm.label.distribution.copy()
+        for i in range(2):
+            assert step(model, i) == i + 1
+            assert model.dm.label.occurrences == counts
+            numpy.testing.assert_array_equal(model.dm.label.distribution, distribution)
+
+
+def test_gather_combines_predictions_and_averages_scalar_loss() -> None:
+    distributor = DataParallelDistributor(num_devices=2)
+    output = RegressorOutput(jax.numpy.arange(12).reshape(2, 3, 2), jax.numpy.array([1.0, 3.0]))
+    combined = distributor.gather(output)
+    assert_type(combined, RegressorOutput)
+    numpy.testing.assert_array_equal(combined.predictions, numpy.arange(12).reshape(6, 2))
+    assert combined.loss == 2.0
+
+
+@pytest.mark.skipif(jax.local_device_count() < 2, reason="Requires two local JAX devices")
+def test_parallel_trainer_preserves_example_order_and_batch_metadata() -> None:
+    class Model(BaseFlaxModel[RegressionDataModule[AsBatch], RegressorOutput]):
+        def __init__(self) -> None:
+            self.weight = nnx.Param(jax.numpy.ones(()))
+
+        def __call__(self, inputs: RegressionDataModule[AsBatch], params: None = None) -> RegressorOutput:
+            assert len(inputs) == 4
+            assert inputs.features.shape[0] == 2
+            predictions = jax.numpy.asarray(inputs.features[:, 0]) * self.weight[...]
+            return RegressorOutput(predictions, predictions.mean())
+
+    class Evaluator(RegressionEvaluator):
+        def update(self, inputs: RegressionDataModule[AsBatch], output: RegressorOutput) -> None:
+            assert len(inputs) == 4
+            numpy.testing.assert_array_equal(output.predictions, inputs.features[:, 0])
+            assert output.loss == 1.5
+            seen.extend(output.predictions.tolist())
+
+        def clone(self) -> Self:
+            return self
+
+    seen: list[float] = []
+    dm = RegressionDataModule(features=TensorTransform(), target=ScalarTransform())
+    loader = DataLoader(sampler=BasicBatchSampler(batch_size=4), collator=dm.batch)
+    trainer = FlaxTrainer(
+        train_dataloader=loader,
+        distributor=DataParallelDistributor(num_devices=2),
+        callbacks=[EvaluationCallback(Evaluator())],
+        max_epochs=1,
+    )
+    rows = [RegressionExample(numpy.array([i], dtype=numpy.float32), float(i)) for i in range(4)]
+    with use_rngs(42):
+        trainer.train(Model(), rows)
+    assert seen == [0, 1, 2, 3]
+
+
+@pytest.mark.skipif(jax.local_device_count() < 2, reason="Requires two local JAX devices")
+def test_parallel_nested_metadata_preserves_collated_size() -> None:
+    class Info(DataModule):
+        id: MetadataTransform
+
+    class Dataset(DataModule):
+        value: ScalarTransform
+        info: Info
+
+    dm = Dataset(value=ScalarTransform(), info=Info(id=MetadataTransform()))
+    inputs = dm.model_inputs(dm.batch([{"value": i, "info": {"id": str(i)}} for i in range(6)]))
+    distributor = DataParallelDistributor(num_devices=2)
+    sizes = distributor.map(lambda x: (len(x), len(x.info), x.value.shape[0]))(distributor.shard(inputs))
+    numpy.testing.assert_array_equal(sizes, [[6, 6], [6, 6], [3, 3]])
+    assert len(inputs.info) == 6
+
+
+def test_model_inputs_exclude_ids_before_jit() -> None:
+    class Batch(DataModule[DataModuleModeT, dict, "Batch[AsInstance]", "Batch[AsBatch]", "Batch[AsModelInput]"]):
+        id: MetadataTransform[dict, str]
+        value: ScalarTransform
+
+    class Model(BaseFlaxModel[Batch[AsModelInput], RegressorOutput]):
+        def __init__(self, dm: Batch) -> None:
+            self.dm = dm
+            self.weight = nnx.Param(jax.numpy.array(1.0, dtype=jax.numpy.float32))
+
+        def __call__(self, inputs: Batch[AsModelInput], params: None = None) -> RegressorOutput:
+            assert inputs.id is None
+            predictions = self.weight[...] * inputs.value
+            return RegressorOutput(predictions, jax.numpy.square(predictions).mean())
+
+    class Engine(DefaultFlaxTrainingEngine):
+        def train_step(self, inputs, state, trainer):
+            traces.append("train")
+            return super().train_step(inputs, state, trainer)
+
+        def eval_step(self, inputs, state, trainer):
+            traces.append("eval")
+            return super().eval_step(inputs, state, trainer)
+
+    class Evaluator:
+        def update(self, inputs: Batch[AsBatch], output: RegressorOutput) -> None:
+            seen_ids.extend(inputs.id)
+
+        def compute(self) -> dict[str, float]:
+            return {}
+
+        def reset(self) -> None:
+            pass
+
+        def clone(self) -> Self:
+            return self
+
+    traces: list[str] = []
+    seen_ids: list[str] = []
+    rows = [{"id": str(i), "value": float(i)} for i in range(8)]
+    dm = Batch(id=MetadataTransform(), value=ScalarTransform())
+    loader = DataLoader(sampler=BasicBatchSampler(batch_size=2), collator=dm.batch)
+    trainer = FlaxTrainer(
+        train_dataloader=loader,
+        val_dataloader=loader,
+        engine=Engine(),
+        batch_to_inputs=dm.model_inputs,
+        callbacks=[EvaluationCallback(Evaluator())],
+        max_epochs=1,
+    )
+    with use_rngs(42):
+        model = Model(dm)
+        trainer.train(model, rows[:4], rows[4:])
+        assert traces == ["train", "eval"]
+        assert seen_ids == [str(i) for i in range(8)]
+        seen_ids.clear()
+        assert model.dm.batch(rows).id == [str(i) for i in range(8)]
+        evaluate_flax_model(model, Evaluator(), rows, loader, random_seed=42, batch_to_inputs=dm.model_inputs)
+        assert seen_ids == [str(i) for i in range(8)]
 
 
 class TestTrainingWithRegressor:

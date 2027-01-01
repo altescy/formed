@@ -70,6 +70,7 @@ local evaluator = {
         dropout: 0.2,
       },
       trainer: {
+        batch_to_inputs: ref('datamodule.model_inputs'),
         train_dataloader: {
           type: 'formed.integrations.ml:DataLoader',
           sampler: {
@@ -107,6 +108,7 @@ local evaluator = {
     },
     test_metrics: {
       type: 'flax::evaluate',
+      batch_to_inputs: ref('datamodule.model_inputs'),
       model: ref('model'),
       evaluator: evaluator,
       dataset: ref('test_dataset'),

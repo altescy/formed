@@ -45,8 +45,7 @@ Examples:
 
 """
 
-from collections.abc import Mapping, Sequence
-from functools import partial
+from collections.abc import Callable, Mapping, Sequence
 from typing import Generic, Literal
 
 from flax import nnx
@@ -59,16 +58,21 @@ from formed.workflow import Metrics, use_reporter, use_step_logger
 from ..distributors import BaseDistributor, SingleDeviceDistributor
 from ..model import BaseFlaxModel
 from ..random import require_rngs
-from ..types import IDataLoader, IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
+from ..types import BatchT, IDataLoader, IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
 from .callbacks import FlaxTrainingCallback
 from .engine import DefaultFlaxTrainingEngine, FlaxTrainingEngine
 from .exceptions import StopEarly
 from .state import TrainState
 
 
+def _identity(batch: BatchT) -> BatchT:
+    return batch
+
+
 class FlaxTrainer(
     Generic[
         ItemT,
+        BatchT,
         ModelInputT,
         ModelOutputT,
         ModelParamsT,
@@ -83,13 +87,15 @@ class FlaxTrainer(
 
     Type Parameters:
         ItemT: Type of raw dataset items.
-        ModelInputT: Type of batched model inputs.
+        BatchT: Type of the complete batch seen by evaluators.
+        ModelInputT: Type of the inputs passed to the model.
         ModelOutputT: Type of model outputs.
         ModelParamsT: Type of additional model parameters.
 
     Args:
         train_dataloader: Data loader for training dataset.
         val_dataloader: Optional data loader for validation dataset.
+        batch_to_inputs: Optional conversion from the full batch to model inputs. Defaults to identity.
         engine: Training engine (defaults to DefaultFlaxTrainingEngine).
         callbacks: Sequence of training callbacks.
         distributor: Device distributor (defaults to SingleDeviceDistributor).
@@ -118,10 +124,11 @@ class FlaxTrainer(
     def __init__(
         self,
         *,
-        train_dataloader: IDataLoader[ItemT, ModelInputT],
-        val_dataloader: IDataLoader[ItemT, ModelInputT] | None = None,
+        train_dataloader: IDataLoader[ItemT, BatchT],
+        val_dataloader: IDataLoader[ItemT, BatchT] | None = None,
+        batch_to_inputs: Callable[[BatchT], ModelInputT] = _identity,
         engine: FlaxTrainingEngine[ModelInputT, ModelOutputT, ModelParamsT] | None = None,
-        callbacks: Sequence[FlaxTrainingCallback] = (),
+        callbacks: Sequence[FlaxTrainingCallback[BatchT, ModelOutputT]] = (),
         distributor: BaseDistributor | None = None,
         max_epochs: int = 10,
         eval_strategy: Literal["epoch", "step"] = "epoch",
@@ -132,6 +139,7 @@ class FlaxTrainer(
         train_prefix: str = "train/",
         val_prefix: str = "val/",
     ) -> None:
+        self._batch_to_inputs = batch_to_inputs
         self._train_dataloader = train_dataloader
         self._val_dataloader = val_dataloader
         self._engine = engine or DefaultFlaxTrainingEngine[ModelInputT, ModelOutputT, ModelParamsT]()
@@ -193,7 +201,7 @@ class FlaxTrainer(
             state = self._engine.create_state(rngs, self, model)
 
         train_step = self._distributor.map(self._engine.train_step, static_argnums=(2,))
-        eval_step = partial(nnx.jit, static_argnames=("trainer"))(self._engine.eval_step)  # pyright: ignore[reportArgumentType]
+        eval_step = nnx.jit(self._engine.eval_step, static_argnums=(2,))
 
         report = use_reporter()
 
@@ -219,20 +227,20 @@ class FlaxTrainer(
             for callback in self._callbacks:
                 callback.on_batch_end(self, model, state, epoch, output)
 
-        def new_evaluators() -> list[IEvaluator[ModelInputT, ModelOutputT]]:
+        def new_evaluators() -> list[IEvaluator[BatchT, ModelOutputT]]:
             assert state is not None
             return [callback.on_eval_start(self, model, state) for callback in self._callbacks]
 
         def update_metrics(
-            evaluators: list[IEvaluator[ModelInputT, ModelOutputT]],
-            inputs: ModelInputT,
+            evaluators: list[IEvaluator[BatchT, ModelOutputT]],
+            batch: BatchT,
             output: ModelOutputT,
         ) -> None:
             assert state is not None
             for evaluator in evaluators:
-                evaluator.update(inputs, output)
+                evaluator.update(batch, output)
 
-        def compute_metrics(evaluators: list[IEvaluator[ModelInputT, ModelOutputT]]) -> dict[str, float]:
+        def compute_metrics(evaluators: list[IEvaluator[BatchT, ModelOutputT]]) -> dict[str, float]:
             assert state is not None
             metrics = {}
             for evaluator in evaluators:
@@ -266,7 +274,7 @@ class FlaxTrainer(
             with closing(self._val_dataloader(val_dataset)) as val_dataloader:
                 task = progress.add_task("Evaluation", total=len(val_dataloader))
                 for batch in val_dataloader:
-                    output = eval_step(batch, state, self)
+                    output = eval_step(self._batch_to_inputs(batch), state, self)
                     update_metrics(evaluators, batch, output)
                     progress.advance(task)
             progress.remove_task(task)
@@ -316,13 +324,13 @@ class FlaxTrainer(
                             for batch in train_dataloader:
                                 new_batch(epoch)
 
-                                sharded_batch = self._distributor.shard(batch)
+                                sharded_inputs = self._distributor.shard(self._batch_to_inputs(batch))
                                 replicated_state = self._distributor.replicate(state)
 
-                                replicated_state, replicated_output = train_step(sharded_batch, replicated_state, self)
+                                replicated_state, sharded_output = train_step(sharded_inputs, replicated_state, self)
 
                                 state = self._distributor.unreplicate(replicated_state)
-                                output = self._distributor.unreplicate(replicated_output)
+                                output = self._distributor.gather(sharded_output)
                                 assert state is not None
 
                                 update_metrics(evaluators, batch, output)

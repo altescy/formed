@@ -41,7 +41,7 @@ from flax import nnx
 from formed.common.attributeutils import xgetattr
 
 from ..model import BaseFlaxModel
-from ..types import IOptimizer, ModelInputT, ModelOutputT, ModelParamsT
+from ..types import BatchT, IOptimizer, ModelInputT, ModelOutputT, ModelParamsT
 from .state import TrainState
 
 if TYPE_CHECKING:
@@ -66,7 +66,7 @@ class FlaxTrainingEngine(abc.ABC, Registrable, Generic[ModelInputT, ModelOutputT
     def create_state(
         self,
         rngs: nnx.Rngs,
-        trainer: "FlaxTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
     ) -> TrainState:
         """Create initial training state from model and trainer.
@@ -87,7 +87,7 @@ class FlaxTrainingEngine(abc.ABC, Registrable, Generic[ModelInputT, ModelOutputT
         self,
         inputs: ModelInputT,
         state: TrainState,
-        trainer: "FlaxTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
     ) -> tuple[TrainState, ModelOutputT]:
         """Execute a single training step.
 
@@ -107,7 +107,7 @@ class FlaxTrainingEngine(abc.ABC, Registrable, Generic[ModelInputT, ModelOutputT
         self,
         inputs: ModelInputT,
         state: TrainState,
-        trainer: "FlaxTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
     ) -> ModelOutputT:
         """Execute a single evaluation step.
 
@@ -162,7 +162,7 @@ class DefaultFlaxTrainingEngine(FlaxTrainingEngine[ModelInputT, ModelOutputT, Mo
     def create_state(
         self,
         rngs: nnx.Rngs,
-        trainer: "FlaxTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
     ) -> TrainState:
         graphdef, params, *states = nnx.split(model, nnx.Param, nnx.BatchStat, nnx.RngState)
@@ -181,7 +181,7 @@ class DefaultFlaxTrainingEngine(FlaxTrainingEngine[ModelInputT, ModelOutputT, Mo
         self,
         inputs: ModelInputT,
         state: TrainState,
-        trainer: "FlaxTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
     ) -> tuple[TrainState, ModelOutputT]:
         def step(
             state: "TrainState[BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT]]", inputs: ModelInputT
@@ -215,7 +215,7 @@ class DefaultFlaxTrainingEngine(FlaxTrainingEngine[ModelInputT, ModelOutputT, Mo
         self,
         inputs: ModelInputT,
         state: TrainState,
-        trainer: "FlaxTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
     ) -> ModelOutputT:
         del trainer
 

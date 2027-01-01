@@ -46,8 +46,8 @@ from formed.workflow.utils import WorkflowJSONDecoder, WorkflowJSONEncoder
 
 from .context import use_device
 from .model import BaseTorchModel
-from .training import TorchTrainer
-from .types import IEvaluator, IStreamingDataLoader, ItemT, ModelInputT, ModelOutputT, ModelParamsT
+from .training.trainer import TorchTrainer, _identity
+from .types import BatchT, IEvaluator, IStreamingDataLoader, ItemT, ModelInputT, ModelOutputT, ModelParamsT
 from .utils import move_to_device, set_random_seed
 
 _ModelT = TypeVar("_ModelT", bound=BaseTorchModel)
@@ -154,12 +154,14 @@ def train_torch_model(
 @step("torch::evaluate", format="json")
 def evaluate_torch_model(
     model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
-    evaluator: IEvaluator[ModelInputT, ModelOutputT],
+    evaluator: IEvaluator[BatchT, ModelOutputT],
     dataset: Iterable[ItemT],
-    dataloader: IStreamingDataLoader[ItemT, ModelInputT],
+    dataloader: IStreamingDataLoader[ItemT, BatchT],
     params: ModelParamsT | None = None,
     random_seed: int | None = None,
     device: Annotated[str | torch.device | None, WorkflowStepArgFlag.IGNORE] = None,
+    *,
+    batch_to_inputs: Callable[[BatchT], ModelInputT] = _identity,
 ) -> Metrics:
     """Evaluate a PyTorch model on a dataset using the provided evaluator.
 
@@ -171,7 +173,8 @@ def evaluate_torch_model(
         model: PyTorch model to evaluate.
         evaluator: Evaluator to compute metrics.
         dataset: Dataset items for evaluation.
-        dataloader: DataLoader to convert items to model inputs.
+        dataloader: DataLoader that collates items into complete batches.
+        batch_to_inputs: Optional conversion from the full batch to model inputs. Defaults to identity.
         params: Optional model parameters to use for evaluation.
         random_seed: Optional random seed for reproducibility.
         device: Optional device (e.g., `"cpu"`, `"cuda"`) to run evaluation on.
@@ -212,10 +215,10 @@ def evaluate_torch_model(
             closing(dataloader(dataset)) as loader,
             progress(loader, desc="Evaluating model") as iterator,
         ):
-            for inputs in iterator:
-                inputs = move_to_device(inputs, device)
+            for batch in iterator:
+                batch, inputs = move_to_device((batch, batch_to_inputs(batch)), device)
                 output = model(inputs, params)
-                evaluator.update(inputs, output)
+                evaluator.update(batch, output)
 
     metrics = evaluator.compute()
     logger.info("Evaluation metrics: %s", ", ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
@@ -227,12 +230,14 @@ def evaluate_torch_model(
 @step("torch::predict_without_caching", cacheable=False)
 def predict(
     dataset: Iterable[ItemT],
-    dataloader: IStreamingDataLoader[ItemT, ModelInputT],
+    dataloader: IStreamingDataLoader[ItemT, BatchT],
     model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
-    postprocessor: Callable[[ModelInputT, ModelOutputT], Iterable[_ResultT]],
+    postprocessor: Callable[[BatchT, ModelOutputT], Iterable[_ResultT]],
     params: ModelParamsT | None = None,
     device: Annotated[str | torch.device | None, WorkflowStepArgFlag.IGNORE] = None,
     random_seed: int | None = None,
+    *,
+    batch_to_inputs: Callable[[BatchT], ModelInputT] = _identity,
 ) -> Iterator[_ResultT]:
     """Generate predictions on a dataset using a PyTorch model.
 
@@ -241,9 +246,10 @@ def predict(
 
     Args:
         dataset: Dataset items for prediction.
-        dataloader: DataLoader to convert items to model inputs.
+        dataloader: DataLoader that collates items into complete batches.
         model: PyTorch model to use for prediction.
         postprocessor: Function to convert model outputs to final results.
+        batch_to_inputs: Optional conversion from the full batch to model inputs. Defaults to identity.
         params: Optional model parameters to use for prediction.
         device: Optional device (e.g., `"cpu"`, `"cuda"`) to run prediction on.
         random_seed: Optional random seed for reproducibility.
@@ -268,7 +274,7 @@ def predict(
             closing(dataloader(dataset)) as loader,
             progress(loader, desc="Predicting") as iterator,
         ):
-            for inputs in iterator:
-                inputs = move_to_device(inputs, device)
+            for batch in iterator:
+                batch, inputs = move_to_device((batch, batch_to_inputs(batch)), device)
                 output = model(inputs, params)
-                yield from postprocessor(inputs, output)
+                yield from postprocessor(batch, output)

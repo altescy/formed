@@ -43,7 +43,16 @@ from .transforms import (
     VariableTensorTransform,
     register_dataclass,
 )
-from .types import AnalyzedText, AsBatch, AsConverter, AsInstance, DataModuleMode, DataModuleModeT, IDSequenceBatch
+from .types import (
+    AnalyzedText,
+    AsBatch,
+    AsConverter,
+    AsInstance,
+    AsModelInput,
+    DataModuleMode,
+    DataModuleModeT,
+    IDSequenceBatch,
+)
 
 __all__ = [
     # dataloader
@@ -99,6 +108,7 @@ __all__ = [
     "AsBatch",
     "AsInstance",
     "AsConverter",
+    "AsModelInput",
     "DataModuleMode",
     "DataModuleModeT",
     "IDSequenceBatch",

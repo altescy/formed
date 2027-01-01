@@ -56,7 +56,8 @@ class MetadataTransform(
     MetadataTransform does not modify data during instance transformation and
     simply collects values into a list during batching. This is useful for
     metadata like IDs, filenames, or other non-numerical information that should
-    be preserved but not transformed into tensors.
+    be preserved but not transformed into tensors. In AsModelInput mode the
+    field is always None, even when it is required in the original batch.
 
     Type Parameters:
         _S: Source data type before accessor
@@ -80,6 +81,9 @@ class MetadataTransform(
 
     def batch(self, batch: Sequence[_T], /) -> Sequence[_T]:
         return list(batch)
+
+    def _model_input(self, batch: object, /) -> None:
+        return None
 
 
 @BaseTransform.register("label")
