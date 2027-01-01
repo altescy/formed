@@ -1,6 +1,6 @@
 import dataclasses
 from pathlib import Path
-from typing import Generic, Optional, cast
+from typing import Generic, NamedTuple, Optional, cast
 
 import jax
 import numpy
@@ -56,8 +56,8 @@ class RegressionDataModule(
     DataModule[
         DataModuleModeT,
         RegressionExample,
-        "RegressionDataModule[AsInstance, RegressionExample]",
-        "RegressionDataModule[AsBatch, RegressionExample]",
+        "RegressionDataModule[AsInstance]",
+        "RegressionDataModule[AsBatch]",
     ],
     Generic[DataModuleModeT],
 ):
@@ -130,8 +130,8 @@ def test_jit_preserves_model_datamodule_metadata_transform() -> None:
 
     @nnx.jit
     def predict(model, batch):
-        assert batch.id is None
-        return batch.value + 1
+        assert batch.id is not None
+        return batch.value + len(batch)
 
     model = Model()
     for i in range(2):
@@ -139,6 +139,72 @@ def test_jit_preserves_model_datamodule_metadata_transform() -> None:
         assert batch.id == [str(i)]
         numpy.testing.assert_array_equal(predict(model, batch), [i + 1])
         assert isinstance(model.datamodule.id, MetadataTransform)
+
+
+def test_model_inputs_exclude_ids_before_jit() -> None:
+    class Inputs(NamedTuple):
+        value: numpy.ndarray | jax.Array
+
+    class Batch(DataModule[DataModuleModeT, dict, "Batch[AsInstance]", "Batch[AsBatch]"]):
+        id: MetadataTransform[dict, str]
+        value: ScalarTransform
+
+        @staticmethod
+        def model_inputs(batch: "Batch[AsBatch]") -> Inputs:
+            return Inputs(batch.value)
+
+    class Model(BaseFlaxModel[Inputs, RegressorOutput]):
+        def __init__(self) -> None:
+            self.weight = nnx.Param(jax.numpy.array(1.0, dtype=jax.numpy.float32))
+
+        def __call__(self, inputs: Inputs, params: None = None) -> RegressorOutput:
+            assert isinstance(inputs, Inputs)
+            predictions = self.weight[...] * inputs.value
+            return RegressorOutput(predictions, jax.numpy.square(predictions).mean())
+
+    class Engine(DefaultFlaxTrainingEngine):
+        def train_step(self, inputs, state, trainer):
+            traces.append("train")
+            return super().train_step(inputs, state, trainer)
+
+        def eval_step(self, inputs, state, trainer):
+            traces.append("eval")
+            return super().eval_step(inputs, state, trainer)
+
+    class Evaluator:
+        def update(self, inputs: Batch[AsBatch], output: RegressorOutput) -> None:
+            seen_ids.extend(inputs.id)
+
+        def compute(self) -> dict[str, float]:
+            return {}
+
+        def reset(self) -> None:
+            pass
+
+        def clone(self) -> Self:
+            return self
+
+    traces: list[str] = []
+    seen_ids: list[str] = []
+    rows = [{"id": str(i), "value": float(i)} for i in range(8)]
+    dm = Batch(id=MetadataTransform(), value=ScalarTransform())
+    loader = DataLoader(sampler=BasicBatchSampler(batch_size=2), collator=dm.batch)
+    trainer = FlaxTrainer(
+        train_dataloader=loader,
+        val_dataloader=loader,
+        batch_to_inputs=dm.model_inputs,
+        engine=Engine(),
+        callbacks=[EvaluationCallback(Evaluator())],
+        max_epochs=1,
+    )
+    with use_rngs(42):
+        model = Model()
+        trainer.train(model, rows[:4], rows[4:])
+        assert traces == ["train", "eval"]
+        assert seen_ids == [str(i) for i in range(8)]
+        seen_ids.clear()
+        evaluate_flax_model(model, Evaluator(), rows, loader, batch_to_inputs=dm.model_inputs, random_seed=42)
+        assert seen_ids == [str(i) for i in range(8)]
 
 
 class TestTrainingWithRegressor:
@@ -154,54 +220,6 @@ class TestTrainingWithRegressor:
             if inputs.target is not None:
                 loss = jax.numpy.mean((preds - inputs.target) ** 2)
             return RegressorOutput(predictions=preds, loss=loss)
-
-    @staticmethod
-    def test_metadata_is_only_visible_to_evaluators(regression_dataset) -> None:
-        @dataclasses.dataclass
-        class Example(RegressionExample):
-            id: str
-
-        class WithMetadata(RegressionDataModule):
-            id: Extra[MetadataTransform] = Extra.default()
-
-        datamodule = WithMetadata(
-            features=TensorTransform(),
-            target=ScalarTransform(),
-            id=MetadataTransform(),
-        )
-        rows = [Example(example.features, example.target, str(i)) for i, example in enumerate(regression_dataset[:8])]
-        loader = DataLoader(sampler=BasicBatchSampler(batch_size=2), collator=datamodule.batch)
-        traces = []
-        seen_ids = []
-
-        class Engine(DefaultFlaxTrainingEngine):
-            def train_step(self, inputs, state, trainer):
-                traces.append(("train", inputs.id))
-                return super().train_step(inputs, state, trainer)
-
-            def eval_step(self, inputs, state, trainer):
-                traces.append(("eval", inputs.id))
-                return super().eval_step(inputs, state, trainer)
-
-        class Evaluator(RegressionEvaluator):
-            def update(self, inputs, output):
-                assert isinstance(inputs, WithMetadata) and inputs.id is not None
-                seen_ids.extend(inputs.id)
-                super().update(inputs, output)
-
-        trainer = FlaxTrainer(
-            train_dataloader=loader,
-            val_dataloader=loader,
-            engine=Engine(),
-            callbacks=[EvaluationCallback(Evaluator())],
-            max_epochs=1,
-        )
-        with use_rngs(42):
-            trainer.train(TestTrainingWithRegressor.FlaxRegressor(feature_dim=10), rows[:4], rows[4:])
-
-        # Python runs once per JIT trace, while evaluators run for every batch.
-        assert traces == [("train", None), ("eval", None)]
-        assert seen_ids == [str(i) for i in range(8)]
 
     @staticmethod
     def test_evaluation_returns_metrics(regression_dataset: list[RegressionExample]) -> None:
@@ -340,8 +358,8 @@ class TextClassificationDataModule(
     DataModule[
         DataModuleModeT,
         TextClassificationExample,
-        "TextClassificationDataModule[AsInstance, TextClassificationExample]",
-        "TextClassificationDataModule[AsBatch, TextClassificationExample]",
+        "TextClassificationDataModule[AsInstance]",
+        "TextClassificationDataModule[AsBatch]",
     ],
     Generic[DataModuleModeT],
 ):

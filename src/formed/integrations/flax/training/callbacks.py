@@ -48,7 +48,7 @@ from formed.integrations._early_stopping import EarlyStoppingDecision, EarlyStop
 from formed.workflow import use_step_logger, use_step_workdir
 
 from ..model import BaseFlaxModel
-from ..types import IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
+from ..types import BatchT, IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
 from .exceptions import StopEarly
 from .state import TrainState
 
@@ -56,7 +56,7 @@ if TYPE_CHECKING:
     from .trainer import FlaxTrainer
 
 
-class FlaxTrainingCallback(Registrable):
+class FlaxTrainingCallback(Registrable, Generic[BatchT, ModelOutputT]):
     """Base class for training callbacks.
 
     Callbacks provide hooks to execute custom logic at various points
@@ -82,7 +82,7 @@ class FlaxTrainingCallback(Registrable):
 
     def on_training_start(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> None:
@@ -90,7 +90,7 @@ class FlaxTrainingCallback(Registrable):
 
     def on_training_end(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> TrainState:
@@ -102,7 +102,7 @@ class FlaxTrainingCallback(Registrable):
 
     def on_epoch_start(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         epoch: int,
@@ -111,7 +111,7 @@ class FlaxTrainingCallback(Registrable):
 
     def on_epoch_end(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         epoch: int,
@@ -120,7 +120,7 @@ class FlaxTrainingCallback(Registrable):
 
     def on_batch_start(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         epoch: int,
@@ -129,7 +129,7 @@ class FlaxTrainingCallback(Registrable):
 
     def on_batch_end(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         epoch: int,
@@ -139,10 +139,10 @@ class FlaxTrainingCallback(Registrable):
 
     def on_eval_start(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
-    ) -> IEvaluator[ModelInputT, ModelOutputT]:
+    ) -> IEvaluator[BatchT, ModelOutputT]:
         class DummyMetric(IEvaluator):
             def update(self, inputs, output, /) -> None:
                 pass
@@ -160,7 +160,7 @@ class FlaxTrainingCallback(Registrable):
 
     def on_eval_end(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         metrics: Mapping[str, float],
@@ -170,7 +170,7 @@ class FlaxTrainingCallback(Registrable):
 
     def on_log(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         metrics: Mapping[str, float],
@@ -180,7 +180,7 @@ class FlaxTrainingCallback(Registrable):
 
 
 @FlaxTrainingCallback.register("evaluation")
-class EvaluationCallback(FlaxTrainingCallback, Generic[ModelInputT, ModelOutputT]):
+class EvaluationCallback(FlaxTrainingCallback[BatchT, ModelOutputT]):
     """Callback for computing metrics using a custom evaluator.
 
     This callback integrates a custom evaluator into the training loop,
@@ -198,15 +198,15 @@ class EvaluationCallback(FlaxTrainingCallback, Generic[ModelInputT, ModelOutputT
 
     """
 
-    def __init__(self, evaluator: IEvaluator[ModelInputT, ModelOutputT]) -> None:
+    def __init__(self, evaluator: IEvaluator[BatchT, ModelOutputT]) -> None:
         self._evaluator = evaluator
 
-    def on_eval_start(  # pyright: ignore[reportIncompatibleMethodOverride]
+    def on_eval_start(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
-    ) -> IEvaluator[ModelInputT, ModelOutputT]:
+    ) -> IEvaluator[BatchT, ModelOutputT]:
         evaluator = self._evaluator.clone()
         evaluator.reset()
         return evaluator
@@ -262,7 +262,7 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
 
     def on_training_start(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> None:
@@ -271,7 +271,7 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
 
     def on_eval_end(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         metrics: Mapping[str, float],
@@ -290,7 +290,7 @@ class EarlyStoppingCallback(FlaxTrainingCallback):
 
     def on_training_end(
         self,
-        trainer: "FlaxTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "FlaxTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> TrainState:

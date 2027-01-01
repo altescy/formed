@@ -27,7 +27,7 @@ Examples:
 """
 
 from collections.abc import Mapping
-from typing import Any, Generic
+from typing import TYPE_CHECKING, Any, Generic
 
 import torch.nn as nn
 from colt import Registrable
@@ -75,17 +75,6 @@ class BaseTorchModel(
         """
         raise NotImplementedError()
 
-    def __call___(self, inputs: ModelInputT, params: ModelParamsT | None = None) -> ModelOutputT:
-        """Invoke the model on the given inputs.
-
-        This method wraps the forward method and can include additional
-        functionality such as hooks or pre/post-processing.
-
-        Args:
-            inputs: Input data to the model.
-            params: Optional additional parameters for the forward pass.
-
-        Returns:
-            Model output.
-        """
-        return super().__call__(inputs, params)
+    if TYPE_CHECKING:
+        # Keep nn.Module.__call__ at runtime so PyTorch hooks still run.
+        def __call__(self, inputs: ModelInputT, params: ModelParamsT | None = None) -> ModelOutputT: ...

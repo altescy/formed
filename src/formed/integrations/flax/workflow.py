@@ -27,7 +27,7 @@ Examples:
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -38,6 +38,7 @@ from flax import nnx
 
 from formed.common.ctxutils import closing
 from formed.common.rich import progress
+from formed.integrations._model_inputs import identity
 from formed.workflow import Format, Metrics, step, use_step_logger
 from formed.workflow.colt import COLT_BUILDER, COLT_TYPEKEY
 from formed.workflow.utils import WorkflowJSONDecoder, WorkflowJSONEncoder
@@ -45,7 +46,7 @@ from formed.workflow.utils import WorkflowJSONDecoder, WorkflowJSONEncoder
 from .model import BaseFlaxModel
 from .random import use_rngs
 from .training import FlaxTrainer
-from .types import IDataLoader, IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
+from .types import BatchT, IDataLoader, IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
 
 
 @Format.register("flax::model")
@@ -138,11 +139,13 @@ def train_flax_model(
 @step("flax::evaluate", format="json")
 def evaluate_flax_model(
     model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT],
-    evaluator: IEvaluator[ModelInputT, ModelOutputT],
+    evaluator: IEvaluator[BatchT, ModelOutputT],
     dataset: list[ItemT],
-    dataloader: IDataLoader[ItemT, ModelInputT],
+    dataloader: IDataLoader[ItemT, BatchT],
     params: ModelParamsT | None = None,
     random_seed: int | None = None,
+    *,
+    batch_to_inputs: Callable[[BatchT], ModelInputT] = identity,
 ) -> Metrics:
     """Evaluate a Flax model on a dataset using the provided evaluator.
 
@@ -150,7 +153,8 @@ def evaluate_flax_model(
         model: Flax model to evaluate.
         evaluator: Evaluator to compute metrics.
         dataset: Dataset items for evaluation.
-        dataloader: DataLoader to convert items to model inputs.
+        dataloader: DataLoader that collates items into complete batches.
+        batch_to_inputs: Optional projection from the complete batch to model inputs.
         params: Optional model parameters to use for evaluation.
 
     Returns:
@@ -167,9 +171,9 @@ def evaluate_flax_model(
             closing(dataloader(dataset)) as loader,
             progress(loader, desc="Evaluating model") as iterator,
         ):
-            for inputs in iterator:
-                output = model(inputs, params)
-                evaluator.update(inputs, output)
+            for batch in iterator:
+                output = model(batch_to_inputs(batch), params)
+                evaluator.update(batch, output)
 
         metrics = evaluator.compute()
         logger.info("Evaluation metrics: %s", ", ".join(f"{k}={v:.4f}" for k, v in metrics.items()))

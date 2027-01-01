@@ -119,20 +119,18 @@ DataModule has three modes that control field types and behavior:
 Proper type annotations allow type checkers to track types across transformation stages:
 
 ```python
-from typing import TypeVar
+from typing import Any
 from formed.integrations.ml import types as mlt
-
-T = TypeVar("T")
 
 class TextClassificationDataModule(
     ml.DataModule[
         mlt.DataModuleModeT,                                # DataModule mode
-        T,                                                  # Type accepted by instance()
+        dict[str, Any],                                    # Type accepted by instance()
         "TextClassificationDataModule[mlt.AsInstance]",     # Type returned by instance() / accepted by batch()
         "TextClassificationDataModule[mlt.AsBatch]",        # Type returned by batch()
     ]
 ):
-    id: ml.MetadataTransform
+    id: ml.MetadataTransform[Any, str]
     text: ml.Tokenizer
     label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()
 
@@ -160,15 +158,46 @@ The ML integration provides special field descriptors for common patterns:
   - Use `Param` for metadata or configuration that doesn't need transformation
   - These fields bypass the transformation pipeline
 
-### Batch metadata
+### Batch metadata and model inputs
 
-Use `ml.MetadataTransform` for per-example values such as IDs and filenames.
-Evaluators can read them on the original batch. To give a custom transform
-the same behavior, declare `__is_metadata__ = True` on its class.
+A batch can contain more information than the model needs. For example,
+`ml.MetadataTransform[Any, str]` preserves an ID as a string on each instance
+and a `Sequence[str]` on the batch. Use `ml.Extra` only when the value can
+actually be absent.
 
-JAX omits these fields from the batch's pytree and restores them as `None`
-when reconstructing the batch. Changing IDs therefore does not invalidate
-the compiled function. See [Flax and JIT compilation](../../reference/integrations/flax.md#keeping-metadata-out-of-jit-compilation).
+Define the model's input type alongside the data module and select its
+fields with a typed function. For the text classifier above, the model
+needs the tokenized text and an optional label.
+
+```python
+from typing import NamedTuple
+
+import numpy
+
+class TextClassifierInput(NamedTuple):
+    text: ml.Tokenizer[mlt.AsBatch]
+    label: numpy.ndarray | None
+
+def model_inputs(batch: TextClassificationDataModule[mlt.AsBatch]) -> TextClassifierInput:
+    return TextClassifierInput(batch.text, batch.label)
+```
+
+Use `TextClassifierInput` as the first type argument of `BaseFlaxModel` or
+`BaseTorchModel`. Pass `batch_to_inputs=model_inputs` to the trainer and to
+standalone evaluation or prediction steps. The trainer applies the function
+to each batch before sharding or device transfer. Evaluators and prediction
+postprocessors still receive the original batch, including the IDs.
+If the batch already matches the model input, omit `batch_to_inputs`.
+
+Both trainers use the type parameter order
+`[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]`. For an existing
+four-argument annotation that uses the full batch as input, repeat that
+batch type in the second and third positions.
+
+For a workflow, define `model_inputs` as a static method of the data module
+and reference it with `batch_to_inputs: ref('datamodule.model_inputs')`.
+See [Flax and JIT compilation](../../reference/integrations/flax.md#keeping-metadata-out-of-jit-compilation)
+for the effect on compilation.
 
 ## Metrics
 

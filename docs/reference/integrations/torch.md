@@ -27,6 +27,14 @@
     - [Trainer](#formed.integrations.torch.training.trainer)
 - [Workflow](#formed.integrations.torch.workflow)
 
+## Model inputs
+
+`TorchTrainer`, `torch::evaluate` and `torch::predict` accept the same
+[`batch_to_inputs` function](../../guides/integrations/ml.md#batch-metadata-and-model-inputs).
+Only the selected inputs are moved to the model's device. The evaluator or
+prediction postprocessor receives the original batch and model output.
+If a metric combines tensors from both, align their devices in the metric.
+
 ::: formed.integrations.torch.context
 ::: formed.integrations.torch.dataloader
 ::: formed.integrations.torch.distributors

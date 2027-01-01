@@ -119,8 +119,8 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
 
     This function automatically registers dataclasses as JAX pytrees, enabling
     them to be used with JAX transformations like jax.jit, jax.vmap, and jax.grad.
-    It distinguishes between dynamic inputs, static values and metadata that
-    only belongs to the original batch.
+    Static fields participate in the JIT cache key. Data modules also retain
+    their mode and batch size across pytree round trips.
 
     Args:
         cls: A dataclass type to register.
@@ -130,11 +130,8 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
 
     Note:
         - If JAX is not installed, this function does nothing.
-        - Fields marked with __is_static__ or JAX_STATIC_FIELD are static, even
-          when the transform inherits __is_metadata__.
-        - Metadata values are reconstructed as None. The transforms themselves
-          are preserved when JAX rebuilds a converter.
-        - Fields with init=False and not marked as Param are dropped.
+        - Fields marked with __is_static__ or JAX_STATIC_FIELD become meta_fields.
+        - DataModule retains its mode and batch size as static auxiliary data.
         - Registration is idempotent; registering twice has no effect.
         - If the class is a DataModule, recursively registers nested dataclasses.
 
@@ -155,44 +152,43 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
     with suppress(ImportError):
         import jax
 
-        data_fields: list[str] = []
-        static_fields: list[str] = []
-        metadata_fields: list[str] = []
-        for field in dataclasses.fields(cls):
-            if not field.init and not _is_param_field(field.type):
-                continue
-            field_class = _find_dataclass_field(field.type)
-            if field_class is not None and getattr(cls, "__is_datamodule__", False):
-                register_dataclass(field_class)
-            if field.metadata.get(JAX_STATIC_FIELD, False) or getattr(field_class, "__is_static__", False):
-                static_fields.append(field.name)
-            elif getattr(field_class, "__is_metadata__", False):
-                metadata_fields.append(field.name)
-            else:
-                data_fields.append(field.name)
+        fields = [field for field in dataclasses.fields(cls) if field.init or _is_param_field(field.type)]
+        if getattr(cls, "__is_datamodule__", False):
+            for field in fields:
+                field_class = _find_dataclass_field(field.type)
+                if field_class is not None:
+                    register_dataclass(field_class)
 
-        if metadata_fields:
-            # JAX's dataclass registration cannot supply values for omitted required
-            # fields. Keep their values out of both the leaves and the JIT cache key.
-            keys = [(jax.tree_util.GetAttrKey(name), name) for name in data_fields]
-            aux_fields = static_fields + metadata_fields
+            # Mode and size are init=False. A transform's concrete class can also
+            # differ from its annotation, so the converter determines static fields.
+            keys = {field.name: jax.tree_util.GetAttrKey(field.name) for field in fields}
 
             def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], tuple[Any, ...]]:
-                children = [(key, getattr(obj, name)) for key, name in keys]
-                static = tuple(getattr(obj, name) for name in static_fields)
-                # NNX also rebuilds converters stored on a model. Preserve their
-                # transforms, but never include per-example values in the cache key.
-                transforms = {}
-                if isinstance(obj, DataModule) and obj.__mode__ in (None, DataModuleMode.AS_CONVERTER):
-                    transforms = obj.__field_transforms__
-                return children, static + tuple(transforms.get(name) for name in metadata_fields)
+                static = obj._static_fields
+                children = [(key, getattr(obj, name)) for name, key in keys.items() if name not in static]
+                values = tuple((name, getattr(obj, name)) for name in keys if name in static)
+                return children, (obj.__mode__, obj._batch_size, values)
 
-            def unflatten(static: tuple[Any, ...], children: Iterable[Any]) -> Any:
-                return cls(**dict(zip(data_fields, children)), **dict(zip(aux_fields, static)))
+            def unflatten(aux: tuple[Any, ...], children: Iterable[Any]) -> Any:
+                mode, size, values = aux
+                static = dict(values)
+                names = (name for name in keys if name not in static)
+                obj = cls(**dict(zip(names, children, strict=True)), **static)
+                obj.__mode__ = mode
+                obj._batch_size = size
+                obj._static_fields = tuple(static)
+                return obj
 
             jax.tree_util.register_pytree_with_keys(cls, flatten_with_keys, unflatten)
             return cls
 
+        static_fields = [
+            field.name
+            for field in fields
+            if field.metadata.get(JAX_STATIC_FIELD, False)
+            or getattr(_find_dataclass_field(field.type), "__is_static__", False)
+        ]
+        data_fields = [field.name for field in fields if field.name not in static_fields]
         try:
             jax.tree_util.register_dataclass(cls, data_fields=data_fields, meta_fields=static_fields)
         except ValueError as error:
@@ -457,10 +453,7 @@ class BaseTransform(
                   Can be a string (attribute/key name) or a callable.
 
     Class Attributes:
-        __is_static__: If True, the batched value is static for JAX. Takes
-            precedence over __is_metadata__.
-        __is_metadata__: If True, the value is kept on the original batch and
-            omitted from JAX pytrees.
+        __is_static__: If True, indicates the batched value is static for JAX.
         __process_parent__: If True, the accessor receives the entire parent object.
 
     Abstract Methods:
@@ -500,7 +493,6 @@ class BaseTransform(
     )
 
     __is_static__: ClassVar[bool] = False
-    __is_metadata__: ClassVar[bool] = False
     __process_parent__: ClassVar[bool] = False
 
     @abc.abstractmethod
@@ -801,6 +793,7 @@ class DataModule(
     __param_fields__: ClassVar[Mapping[str, dataclasses.Field] | None] = None
     __extra_fields__: ClassVar[Mapping[str, dataclasses.Field] | None] = None
 
+    _static_fields: tuple[str, ...] = dataclasses.field(default=(), init=False, repr=False, compare=False)
     _batch_size: int | None = dataclasses.field(
         default=None, init=False, repr=False, compare=False, metadata={JAX_STATIC_FIELD: True}
     )
@@ -827,10 +820,14 @@ class DataModule(
     def __post_init__(self) -> None:
         if self.__mode__ not in (None, DataModuleMode.AS_CONVERTER):
             return
+        static_fields: list[str] = []
         for field in dataclasses.fields(self):
             value = getattr(self, field.name)
             if isinstance(value, BaseTransform):
                 value.__set_name__(self.__class__, field.name)
+            if field.init and (field.metadata.get(JAX_STATIC_FIELD) or getattr(type(value), "__is_static__", False)):
+                static_fields.append(field.name)
+        self._static_fields = tuple(static_fields)
 
     @property
     def __field_transforms__(self) -> Mapping[str, BaseTransform]:
@@ -911,6 +908,7 @@ class DataModule(
                 fields[name] = _UNAVAILABLE
 
         instance = cast(_InstanceT, dataclasses.replace(self, **fields))
+        setattr(instance, "_static_fields", self._static_fields)
         setattr(instance, "__mode__", DataModuleMode.AS_INSTANCE)
 
         return instance
@@ -961,6 +959,7 @@ class DataModule(
                 fields[name] = _UNAVAILABLE
 
         batch = cast(_BatchT, dataclasses.replace(self, **fields))
+        setattr(batch, "_static_fields", self._static_fields)
         setattr(batch, "__mode__", DataModuleMode.AS_BATCH)
 
         batch._batch_size = len(instances)

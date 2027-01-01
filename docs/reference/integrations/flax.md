@@ -22,29 +22,26 @@
 
 ## Keeping metadata out of JIT compilation
 
-Use `MetadataTransform` for example IDs, filenames and other values needed
-by evaluators. The original batch retains these values. When JAX reconstructs
-the batch inside a compiled step, these fields are `None`. Changing IDs
-across batches does not trigger recompilation.
+Pass a [batch conversion function](../../guides/integrations/ml.md#batch-metadata-and-model-inputs)
+to `FlaxTrainer` and `flax::evaluate` with `batch_to_inputs`. It runs before
+sharding and JIT compilation. For example, when the function selects text
+and labels, changing example IDs alone cannot invalidate the compiled step.
+The evaluator can still read `batch.id`.
+
+When calling JAX directly, convert the batch outside the compiled function.
 
 ```python
-from formed.integrations import ml
-
-class MyDataModule(ml.DataModule):
-    features: ml.TensorTransform
-    id: ml.MetadataTransform
+compiled_step = jax.jit(step)
+for batch in loader:
+    output = compiled_step(datamodule.model_inputs(batch))
+    evaluator.update(batch, output)
 ```
 
-For a custom transform, set `__is_metadata__ = True` on its class to get the
-same behavior. JAX pytree operations such as `jax.tree.map` omit metadata
-values from instances and batches, including nested data modules and
-`Extra` fields. A model can keep a data module for preparing new batches.
-Its transforms survive an `nnx.jit` call.
-
-Use `__is_static__ = True` for hashable values used by the compiled function.
-This takes precedence over `__is_metadata__`, including when inherited from
-`MetadataTransform`. Changes to static values or input shapes can trigger
-recompilation.
+Without a conversion, the entire batch is the model input. A JAX pytree
+round trip preserves the data module's mode, batch size and metadata.
+`MetadataTransform` sets `__is_static__ = True`, so IDs in a full batch can
+still cause recompilation. Reserve static inputs for values used during
+tracing. Changes to input shapes or dtypes can also trigger compilation.
 
 ## Training metrics
 

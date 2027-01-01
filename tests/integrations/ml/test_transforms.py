@@ -27,6 +27,7 @@ from formed.integrations.ml.types import (  # noqa: F401
     AsBatch,
     AsInstance,
     Batch,
+    DataModuleMode,
     DataModuleModeT,
     SupportsReconstruct,
 )
@@ -43,11 +44,40 @@ TextTransformT = TypeVar(
 )
 
 
-def test_jax_separates_batch_metadata_from_static_fields() -> None:
+def test_jax_preserves_datamodule_modes_and_metadata() -> None:
     jax = pytest.importorskip("jax")
 
-    class Timestamp(ScalarTransform):
-        __is_metadata__ = True
+    class Sample(DataModule):
+        id: MetadataTransform[Any, str]
+        value: ScalarTransform
+
+    class Dataset(DataModule):
+        sample: Sample
+        note: Extra[MetadataTransform] = Extra.default()
+
+    dm = Dataset(sample=Sample(id=MetadataTransform(), value=ScalarTransform()), note=MetadataTransform())
+    rebuilt = jax.tree_util.tree_map(lambda x: x, dm)
+    item = rebuilt.instance({"sample": {"id": "a", "value": 2}, "note": "first"})
+    instance = jax.tree_util.tree_map(lambda x: x, item)
+    assert instance.__mode__ == item.__mode__ == DataModuleMode.AS_INSTANCE
+    assert instance.sample.id == "a" and instance.note == "first"
+    batch = rebuilt.batch([instance, instance])
+    for result in [jax.tree_util.tree_map(lambda x: x, batch), jax.jit(lambda x: x)(batch)]:
+        assert result.__mode__ == DataModuleMode.AS_BATCH
+        assert len(result) == len(result.sample) == 2
+        assert result.sample.id == ["a", "a"]
+        assert result.note == ["first", "first"]
+        numpy.testing.assert_array_equal(result.sample.value, [2, 2])
+    assert jax.jit(lambda x: len(x))(batch) == 2
+
+    missing = rebuilt.batch([{"sample": {"id": "b", "value": 3}}])
+    result = jax.jit(lambda x: x)(missing)
+    assert result.sample.id == ["b"]
+    assert result.note is None
+
+
+def test_jax_keeps_explicit_static_values() -> None:
+    jax = pytest.importorskip("jax")
 
     class Scale(MetadataTransform[Any, int]):
         __is_static__ = True
@@ -56,56 +86,20 @@ def test_jax_separates_batch_metadata_from_static_fields() -> None:
             return tuple(batch)
 
     class Sample(DataModule):
-        id: MetadataTransform[Any, str]
+        scale: BaseTransform[Any, int, int, Sequence[int]]
         value: ScalarTransform
 
-    class Dataset(DataModule):
-        sample: Sample
-        timestamp: Timestamp
-        scale: Scale
-
-    dm = Dataset(sample=Sample(id=MetadataTransform(), value=ScalarTransform()), timestamp=Timestamp(), scale=Scale())
-    first = dm.batch([{"sample": {"id": "a", "value": 1}, "timestamp": 10, "scale": 2}])
-    second = dm.batch([{"sample": {"id": "b", "value": 3}, "timestamp": 20, "scale": 2}])
-    third = dm.batch([{"sample": {"id": "b", "value": 3}, "timestamp": 20, "scale": 4}])
-
-    paths = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(first)]
-    assert paths == [".sample.value"]
+    dm = Sample(scale=Scale(), value=ScalarTransform())
     traces = []
 
     @jax.jit
     def scaled(batch):
-        assert batch.sample.id is None and batch.timestamp is None
         traces.append(batch.scale[0])
-        return batch.sample.value * batch.scale[0]
+        return batch.value * batch.scale[0]
 
-    numpy.testing.assert_array_equal(scaled(first), [2])
-    numpy.testing.assert_array_equal(scaled(second), [6])
-    numpy.testing.assert_array_equal(scaled(third), [12])
+    for scale, value in [(2, 1), (2, 3), (4, 3)]:
+        numpy.testing.assert_array_equal(scaled(dm.batch([{"scale": scale, "value": value}])), [scale * value])
     assert traces == [2, 4]
-    assert first.sample.id == ["a"]
-    numpy.testing.assert_array_equal(first.timestamp, [10])
-
-
-def test_jax_preserves_nested_metadata_converter_but_omits_its_values() -> None:
-    jax = pytest.importorskip("jax")
-
-    class Metadata(DataModule):
-        __is_metadata__ = True
-        timestamp: ScalarTransform
-
-    class Sample(DataModule):
-        info: Metadata
-        value: ScalarTransform
-
-    dm = Sample(info=Metadata(timestamp=ScalarTransform()), value=ScalarTransform())
-    rebuilt = jax.tree_util.tree_map(lambda x: x, dm)
-    row = {"info": {"timestamp": 10}, "value": 2}
-    instance = rebuilt.instance(row)
-    batch = rebuilt.batch([instance])
-    numpy.testing.assert_array_equal(batch.info.timestamp, [10])
-    assert jax.tree_util.tree_map(lambda x: x, instance).info is None
-    assert jax.tree_util.tree_map(lambda x: x, batch).info is None
 
 
 def test_character_text_analyzer_round_trip() -> None:

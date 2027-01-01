@@ -120,9 +120,9 @@ same tracking URI, database and `mlruns/` directory when resuming.
 Start with `search.jsonnet` to see what Optuna samples, scores and prunes.
 Open the adjacent `workflow.jsonnet` to see how each trial trains and
 evaluates the model. Each workflow reuses its toy model and data setup.
-Both Flax workflows keep example IDs available to evaluators. The data
-module declares IDs with `MetadataTransform`, so changing them across
-batches does not trigger JAX recompilation.
+Both backends use `batch_to_inputs: ref('datamodule.model_inputs')` during
+training and evaluation. Evaluators can access example IDs, while the Flax
+training step can reuse its compiled code when only the IDs change.
 
 | Experiment | Search | Trial workflow | Toy definitions |
 | --- | --- | --- | --- |
@@ -281,14 +281,19 @@ All steps are automatically cached based on their fingerprints (source code + pa
 
 ## Data Module
 
-The `TextClassificationDataModule` handles data preprocessing:
+[`TextClassificationDataModule`](textclf/datamodules.py) collates text,
+optional IDs and optional labels into a complete batch. Its `model_inputs`
+method selects the two fields consumed by both classifiers.
 
 ```python
-@ml.DataModule.register("textclf::text_classification")
-class TextClassificationDataModule:
-    text: TextTransform  # Tokenizer and text transformations
-    id: MetadataTransform  # Example IDs (metadata only)
-    label: LabelIndexer  # Label indexing and vocabulary
+class TextClassifierInput(NamedTuple):
+    text: ml.Tokenizer[mlt.AsBatch]
+    label: numpy.ndarray | None
+
+# Inside TextClassificationDataModule
+@staticmethod
+def model_inputs(batch: "TextClassificationDataModule[mlt.AsBatch]") -> TextClassifierInput:
+    return TextClassifierInput(batch.text, batch.label)
 ```
 
 **Features:**

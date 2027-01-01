@@ -43,6 +43,7 @@ from formed.common.attributeutils import xgetattr
 from ..context import get_device
 from ..model import BaseTorchModel
 from ..types import (
+    BatchT,
     IGradScaler,
     ILRScheduler,
     IOptimizer,
@@ -75,7 +76,7 @@ class TorchTrainingEngine(abc.ABC, Registrable, Generic[ModelInputT, ModelOutput
     @abc.abstractmethod
     def create_state(
         self,
-        trainer: "TorchTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
     ) -> TrainState:
         """Create initial training state from model and trainer.
@@ -95,7 +96,7 @@ class TorchTrainingEngine(abc.ABC, Registrable, Generic[ModelInputT, ModelOutput
         self,
         inputs: ModelInputT,
         state: TrainState,
-        trainer: "TorchTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
     ) -> ModelOutputT:
         """Execute a single training step.
 
@@ -122,7 +123,7 @@ class TorchTrainingEngine(abc.ABC, Registrable, Generic[ModelInputT, ModelOutput
         self,
         inputs: ModelInputT,
         state: TrainState,
-        trainer: "TorchTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
     ) -> ModelOutputT:
         """Execute a single evaluation step.
 
@@ -225,7 +226,7 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
 
     def create_state(
         self,
-        trainer: "TorchTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
     ) -> TrainState:
         # Construct optimizer
@@ -281,7 +282,7 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
         self,
         inputs: ModelInputT,
         state: TrainState,
-        trainer: "TorchTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
     ) -> ModelOutputT:
         del trainer
 
@@ -365,7 +366,7 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
         self,
         inputs: ModelInputT,
         state: TrainState,
-        trainer: "TorchTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[Any, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
     ) -> ModelOutputT:
         del trainer
 

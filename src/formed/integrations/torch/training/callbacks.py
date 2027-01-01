@@ -57,7 +57,7 @@ from formed.workflow import (
 )
 
 from ..model import BaseTorchModel
-from ..types import IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
+from ..types import BatchT, IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
 from .exceptions import StopEarly
 from .state import TrainState
 
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from .trainer import TorchTrainer
 
 
-class TorchTrainingCallback(Registrable):
+class TorchTrainingCallback(Registrable, Generic[BatchT, ModelOutputT]):
     """Base class for training callbacks.
 
     Callbacks provide hooks to execute custom logic at various points
@@ -91,7 +91,7 @@ class TorchTrainingCallback(Registrable):
 
     def on_training_start(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> None:
@@ -99,7 +99,7 @@ class TorchTrainingCallback(Registrable):
 
     def on_training_end(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> TrainState:
@@ -111,7 +111,7 @@ class TorchTrainingCallback(Registrable):
 
     def on_epoch_start(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         epoch: int,
@@ -120,7 +120,7 @@ class TorchTrainingCallback(Registrable):
 
     def on_epoch_end(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         epoch: int,
@@ -129,7 +129,7 @@ class TorchTrainingCallback(Registrable):
 
     def on_batch_start(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         epoch: int,
@@ -138,7 +138,7 @@ class TorchTrainingCallback(Registrable):
 
     def on_batch_end(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         epoch: int,
@@ -148,10 +148,10 @@ class TorchTrainingCallback(Registrable):
 
     def on_eval_start(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
-    ) -> IEvaluator[ModelInputT, ModelOutputT]:
+    ) -> IEvaluator[BatchT, ModelOutputT]:
         class DummyMetric(IEvaluator):
             def update(self, inputs, output, /) -> None:
                 pass
@@ -169,7 +169,7 @@ class TorchTrainingCallback(Registrable):
 
     def on_eval_end(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         metrics: Mapping[str, float],
@@ -179,7 +179,7 @@ class TorchTrainingCallback(Registrable):
 
     def on_log(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         metrics: Mapping[str, float],
@@ -189,7 +189,7 @@ class TorchTrainingCallback(Registrable):
 
 
 @TorchTrainingCallback.register("evaluation")
-class EvaluationCallback(TorchTrainingCallback, Generic[ModelInputT, ModelOutputT]):
+class EvaluationCallback(TorchTrainingCallback[BatchT, ModelOutputT]):
     """Callback for computing metrics using a custom evaluator.
 
     This callback integrates a custom evaluator into the training loop,
@@ -207,15 +207,15 @@ class EvaluationCallback(TorchTrainingCallback, Generic[ModelInputT, ModelOutput
 
     """
 
-    def __init__(self, evaluator: IEvaluator[ModelInputT, ModelOutputT]) -> None:
+    def __init__(self, evaluator: IEvaluator[BatchT, ModelOutputT]) -> None:
         self._evaluator = evaluator
 
-    def on_eval_start(  # pyright: ignore[reportIncompatibleMethodOverride]
+    def on_eval_start(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
-    ) -> IEvaluator[ModelInputT, ModelOutputT]:
+    ) -> IEvaluator[BatchT, ModelOutputT]:
         evaluator = self._evaluator.clone()
         evaluator.reset()
         return evaluator
@@ -270,7 +270,7 @@ class EarlyStoppingCallback(TorchTrainingCallback):
 
     def on_training_start(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> None:
@@ -278,7 +278,7 @@ class EarlyStoppingCallback(TorchTrainingCallback):
 
     def on_eval_end(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         metrics: Mapping[str, float],
@@ -310,7 +310,7 @@ class EarlyStoppingCallback(TorchTrainingCallback):
 
     def on_training_end(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
     ) -> TrainState:
@@ -345,7 +345,7 @@ class GradientNormCallback(TorchTrainingCallback):
 
     def on_log(
         self,
-        trainer: "TorchTrainer[ItemT, ModelInputT, ModelOutputT, ModelParamsT]",
+        trainer: "TorchTrainer[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]",
         model: BaseTorchModel[ModelInputT, ModelOutputT, ModelParamsT],
         state: TrainState,
         metrics: Mapping[str, float],
