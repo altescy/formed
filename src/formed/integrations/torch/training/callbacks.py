@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Generic
 from colt import Registrable
 from typing_extensions import Self
 
-from formed.integrations._early_stopping import EarlyStoppingDecision, EarlyStoppingMonitor
+from formed.common.training import EarlyStoppingDecision, EarlyStoppingMonitor
 from formed.workflow import (
     Metrics,
     use_execution_context,

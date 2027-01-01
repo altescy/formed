@@ -40,7 +40,7 @@ from typing_extensions import TypeVar
 
 from formed.common.ctxutils import closing
 from formed.common.rich import progress
-from formed.integrations._model_inputs import default_model_inputs
+from formed.common.training import default_model_inputs
 from formed.workflow import Format, Metrics, WorkflowStepArgFlag, step, use_step_logger
 from formed.workflow.colt import COLT_BUILDER, COLT_TYPEKEY
 from formed.workflow.utils import WorkflowJSONDecoder, WorkflowJSONEncoder

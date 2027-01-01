@@ -44,7 +44,7 @@ import orbax.checkpoint
 from colt import Registrable
 from typing_extensions import Self
 
-from formed.integrations._early_stopping import EarlyStoppingDecision, EarlyStoppingMonitor
+from formed.common.training import EarlyStoppingDecision, EarlyStoppingMonitor
 from formed.workflow import use_step_logger, use_step_workdir
 
 from ..model import BaseFlaxModel

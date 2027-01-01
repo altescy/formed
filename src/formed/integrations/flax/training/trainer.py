@@ -53,7 +53,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 
 from formed.common.ctxutils import cleanup_stack, closing
 from formed.common.rich import STDERR_CONSOLE
-from formed.integrations._model_inputs import default_model_inputs
+from formed.common.training import default_model_inputs
 from formed.workflow import Metrics, use_reporter, use_step_logger
 
 from ..distributors import BaseDistributor, SingleDeviceDistributor
