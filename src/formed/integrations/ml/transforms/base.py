@@ -51,7 +51,7 @@ from typing import Any, ClassVar, Final, Generic, Literal, NamedTuple, Optional,
 
 import cloudpickle
 from colt import Registrable
-from typing_extensions import TypeVar, dataclass_transform
+from typing_extensions import Format, TypeVar, dataclass_transform, get_annotations
 
 from formed.common.attributeutils import xgetattr
 from formed.common.jax import JAX_STATIC_FIELD
@@ -97,7 +97,7 @@ def _field_types(cls: type) -> dict[str, Any]:
     return fields
 
 
-def _has_marker(annotation: Any, marker: type) -> bool:
+def _has_marker(annotation: Any, marker: Any) -> bool:
     if typing.get_origin(annotation) is typing.Annotated:
         annotation = typing.get_args(annotation)[0]
     if isinstance(annotation, str):
@@ -108,7 +108,7 @@ def _has_marker(annotation: Any, marker: type) -> bool:
         return outer.rsplit(".", 1)[-1] == marker.__name__
     if typing.get_origin(annotation) in (Union, UnionType):
         return marker in typing.get_args(annotation)
-    return annotation is marker
+    return annotation is marker or typing.get_origin(annotation) is marker
 
 
 def _find_dataclass_field(annotation: Any) -> type | None:
@@ -457,12 +457,15 @@ class Param(Generic[_T_co]):
 @dataclass_transform(kw_only_default=True, field_specifiers=(dataclasses.field,))
 class BaseTransformMeta(abc.ABCMeta):
     def __new__(mcls, name, bases, namespace):
-        # A transform left on the class would be bound as a descriptor before
-        # dataclasses has collected the fields. Each converter needs its own copy.
-        for key, default in namespace.items():
-            if isinstance(type(default), BaseTransformMeta):
-                namespace[key] = dataclasses.field(default_factory=partial(deepcopy, default))
         cls = super().__new__(mcls, name, bases, namespace)
+        # Only annotated instance fields need a fresh transform per converter.
+        for key, annotation in get_annotations(cls, format=Format.FORWARDREF).items():
+            default = namespace.get(key)
+            if not isinstance(type(default), BaseTransformMeta):
+                continue
+            if _has_marker(annotation, ClassVar):
+                continue
+            setattr(cls, key, dataclasses.field(default_factory=partial(deepcopy, default)))
         cls = dataclasses.dataclass(kw_only=True)(cls)
         register_dataclass(cls)
         return cls
@@ -599,7 +602,7 @@ class BaseTransform(
         value: InstanceT_co | Self,
     ) -> None: ...
 
-    def __set_name__(self, owner: type["DataModule"], name: str) -> None:
+    def _bind(self, owner: type["DataModule"], name: str) -> None:
         self._parent = owner
         self._field_name = name
         self._extra = name in owner.__get_extra_fields__()
@@ -666,7 +669,9 @@ class BaseTransform(
         self,
         instance: "DataModule",
         owner: type["DataModule"],
-    ) -> InstanceT_co | Self | Any | BatchT_co | None: ...
+    ) -> InstanceT_co | Self | Any | BatchT_co | None:
+        # A transform kept as a class attribute is shared, not a data field.
+        return self
 
     @contextmanager
     def train(self) -> Iterator[None]:
@@ -786,6 +791,10 @@ class _DataModuleState(NamedTuple, Generic[_DataModuleModeT_co]):
     static_fields: tuple[str, ...] = ()
 
 
+class _Unavailable:
+    """Unpickling target for the placeholder stored in older Param fields."""
+
+
 class DataModule(
     BaseTransform[_T, _T, _InstanceT, _BatchT],
     Generic[_DataModuleModeT_co, _T, _InstanceT, _BatchT, _ModelInputT],
@@ -895,7 +904,7 @@ class DataModule(
                 continue
             value = getattr(self, field.name)
             if isinstance(value, BaseTransform):
-                value.__set_name__(self.__class__, field.name)
+                value._bind(self.__class__, field.name)
             if field.init and (field.metadata.get(JAX_STATIC_FIELD) or getattr(type(value), "__is_static__", False)):
                 static_fields.append(field.name)
         self._state = self._state._replace(static_fields=tuple(static_fields))
@@ -1100,3 +1109,7 @@ class DataModule(
             )
             if self.__mode__ == DataModuleMode.AS_CONVERTER and "_static_fields" not in state:
                 self._bind_transforms()
+        # Old instances may contain either a placeholder or the converter value.
+        if self.__mode__ in (DataModuleMode.AS_INSTANCE, DataModuleMode.AS_BATCH):
+            for name in self.__get_param_fields__():
+                setattr(self, name, None)
