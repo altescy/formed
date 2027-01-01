@@ -1,6 +1,6 @@
 import dataclasses
 from pathlib import Path
-from typing import Generic, Optional, cast
+from typing import Generic, Optional, assert_type, cast
 
 import jax
 import numpy
@@ -172,6 +172,7 @@ def test_gather_combines_predictions_and_averages_scalar_loss() -> None:
     distributor = DataParallelDistributor(num_devices=2)
     output = RegressorOutput(jax.numpy.arange(12).reshape(2, 3, 2), jax.numpy.array([1.0, 3.0]))
     combined = distributor.gather(output)
+    assert_type(combined, RegressorOutput)
     numpy.testing.assert_array_equal(combined.predictions, numpy.arange(12).reshape(6, 2))
     assert combined.loss == 2.0
 
