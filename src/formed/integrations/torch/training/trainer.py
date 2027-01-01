@@ -50,7 +50,7 @@ Examples:
 """
 
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Generic, Literal, Optional, cast
 
@@ -65,6 +65,7 @@ from ..context import use_device
 from ..distributors import BaseDistributor, SingleDeviceDistributor
 from ..model import BaseTorchModel
 from ..types import (
+    BatchT,
     IDataLoader,
     IEvaluator,
     ItemT,
@@ -77,6 +78,10 @@ from .callbacks import TorchTrainingCallback
 from .engine import DefaultTorchTrainingEngine, TorchTrainingEngine
 from .exceptions import StopEarly
 from .state import TrainState
+
+
+def _identity(batch: BatchT) -> BatchT:
+    return batch
 
 
 def get_default_max_epochs() -> int:
@@ -92,6 +97,7 @@ def get_default_distributor() -> BaseDistributor:
 class TorchTrainer(
     Generic[
         ItemT,
+        BatchT,
         ModelInputT,
         ModelOutputT,
         ModelParamsT,
@@ -106,13 +112,15 @@ class TorchTrainer(
 
     Type Parameters:
         ItemT: Type of raw dataset items.
-        ModelInputT: Type of batched model inputs.
+        BatchT: Type of the complete batch seen by evaluators.
+        ModelInputT: Type of the inputs passed to the model.
         ModelOutputT: Type of model outputs.
         ModelParamsT: Type of additional model parameters.
 
     Args:
         train_dataloader: Data loader for training dataset.
         val_dataloader: Optional data loader for validation dataset.
+        batch_to_inputs: Optional conversion from the full batch to model inputs. Defaults to identity.
         engine: Training engine (defaults to `DefaultTorchTrainingEngine`).
         callbacks: Sequence of training callbacks.
         distributor: Device distributor (defaults to `SingleDeviceDistributor`).
@@ -145,10 +153,11 @@ class TorchTrainer(
     def __init__(
         self,
         *,
-        train_dataloader: IDataLoader[ItemT, ModelInputT],
-        val_dataloader: Optional[IDataLoader[ItemT, ModelInputT]] = None,
+        train_dataloader: IDataLoader[ItemT, BatchT],
+        val_dataloader: Optional[IDataLoader[ItemT, BatchT]] = None,
+        batch_to_inputs: Callable[[BatchT], ModelInputT] = _identity,
         engine: Optional[TorchTrainingEngine[ModelInputT, ModelOutputT, ModelParamsT]] = None,
-        callbacks: Sequence[TorchTrainingCallback] = (),
+        callbacks: Sequence[TorchTrainingCallback[BatchT, ModelOutputT]] = (),
         distributor: Optional[BaseDistributor] = None,
         max_epochs: Optional[int] = None,
         eval_strategy: Literal["epoch", "step"] = "epoch",
@@ -159,6 +168,7 @@ class TorchTrainer(
         train_prefix: str = "train/",
         val_prefix: str = "val/",
     ) -> None:
+        self._batch_to_inputs = batch_to_inputs
         self._train_dataloader = train_dataloader
         self._val_dataloader = val_dataloader
         self._engine = engine or DefaultTorchTrainingEngine[ModelInputT, ModelOutputT, ModelParamsT]()
@@ -298,20 +308,20 @@ class TorchTrainer(
             for callback in self._callbacks:
                 callback.on_batch_end(self, model, state, epoch, output)
 
-        def new_evaluators() -> list[IEvaluator[ModelInputT, ModelOutputT]]:
+        def new_evaluators() -> list[IEvaluator[BatchT, ModelOutputT]]:
             assert state is not None
             return [callback.on_eval_start(self, model, state) for callback in self._callbacks]
 
         def update_metrics(
-            evaluators: list[IEvaluator[ModelInputT, ModelOutputT]],
-            inputs: ModelInputT,
+            evaluators: list[IEvaluator[BatchT, ModelOutputT]],
+            batch: BatchT,
             output: ModelOutputT,
         ) -> None:
             assert state is not None
             for evaluator in evaluators:
-                evaluator.update(inputs, output)
+                evaluator.update(batch, output)
 
-        def compute_metrics(evaluators: list[IEvaluator[ModelInputT, ModelOutputT]]) -> dict[str, float]:
+        def compute_metrics(evaluators: list[IEvaluator[BatchT, ModelOutputT]]) -> dict[str, float]:
             assert state is not None
             metrics = {}
             for evaluator in evaluators:
@@ -359,8 +369,8 @@ class TorchTrainer(
                 ):
                     task = progress.add_task("Evaluation", total=len(val_dataloader))
                     for batch in val_dataloader:
-                        batch = move_to_device(batch, self._distributor.device)
-                        output = self._engine.eval_step(batch, state, self)
+                        batch, inputs = move_to_device((batch, self._batch_to_inputs(batch)), self._distributor.device)
+                        output = self._engine.eval_step(inputs, state, self)
                         update_metrics(evaluators, batch, output)
                         progress.advance(task)
                 progress.remove_task(task)
@@ -413,8 +423,10 @@ class TorchTrainer(
 
                                 model.train()
 
-                                batch = move_to_device(batch, self._distributor.device)
-                                output = self._engine.train_step(batch, state, self)
+                                batch, inputs = move_to_device(
+                                    (batch, self._batch_to_inputs(batch)), self._distributor.device
+                                )
+                                output = self._engine.train_step(inputs, state, self)
                                 if index == batch_count:
                                     self._engine.flush_gradients(state)
 

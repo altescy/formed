@@ -1,12 +1,16 @@
 """Utility functions for PyTorch integration."""
 
+import dataclasses
 import random
 from collections.abc import Callable, Sequence
+from copy import copy
 from typing import Literal, Optional, TypeVar, Union, cast
 
 import numpy
 import torch
 import torch.nn.functional as F
+
+from formed.common.typeutils import is_namedtuple
 
 from .context import get_device
 from .types import ModelInputT, TensorCompatible
@@ -119,44 +123,53 @@ def move_to_device(inputs: ModelInputT, device: Optional[Union[torch.device, str
     """
     from typing import Any
 
-    visited: set[int] = set()
+    # Projections can share subtrees with the original batch used for metrics.
+    # Copy containers before changing any tensor references.
+    memo: dict[int, Any] = {}
 
     def _move(obj: Any) -> Any:
-        # Handle tensors - move to device
+        if obj is None or isinstance(obj, (int, float, str, bool, type, numpy.ndarray)):
+            return obj
+        key = id(obj)
+        if key in memo:
+            return memo[key]
         if isinstance(obj, torch.Tensor):
-            return obj.to(device)
-
-        # Handle primitives and None - no conversion needed
-        if obj is None or isinstance(obj, (int, float, str, bool, type)):
+            moved = obj.to(device)
+        elif isinstance(obj, dict):
+            moved = copy(obj)
+            memo[key] = moved
+            # Subclasses such as Counter implement additive update semantics.
+            for name, value in obj.items():
+                moved[name] = _move(value)
+        elif isinstance(obj, list):
+            moved = copy(obj)
+            memo[key] = moved
+            moved[:] = [_move(v) for v in obj]
+        elif isinstance(obj, tuple):
+            items = tuple(_move(v) for v in obj)
+            if all(before is after for before, after in zip(obj, items)):
+                moved = obj
+            elif is_namedtuple(obj):
+                moved = type(obj)(*items)
+            else:
+                moved = type(obj)(items)
+        elif dataclasses.is_dataclass(obj) or hasattr(obj, "__dict__"):
+            moved = copy(obj)
+            memo[key] = moved
+            if moved is obj:
+                return obj
+            # Dataclasses may have both slotted fields and attributes added
+            # by __post_init__. Visit both through the same tensor memo.
+            names = set(vars(obj)) if hasattr(obj, "__dict__") else set()
+            if dataclasses.is_dataclass(obj):
+                names.update(field.name for field in dataclasses.fields(obj))
+            for name in names:
+                if not name.startswith("__") and hasattr(obj, name):
+                    object.__setattr__(moved, name, _move(getattr(obj, name)))
+        else:
             return obj
-
-        # Check if already visited to avoid infinite recursion
-        obj_id = id(obj)
-        if obj_id in visited:
-            return obj
-        visited.add(obj_id)
-
-        # Handle dict
-        if isinstance(obj, dict):
-            return {k: _move(v) for k, v in obj.items()}
-
-        # Handle list/tuple
-        if isinstance(obj, (list, tuple)):
-            return type(obj)(_move(x) for x in obj)
-
-        # Handle objects with __dict__ (but not built-in types)
-        if hasattr(obj, "__dict__") and not isinstance(obj, type):
-            try:
-                for key, value in list(obj.__dict__.items()):
-                    # Skip dunder attributes
-                    if not key.startswith("__"):
-                        setattr(obj, key, _move(value))
-            except (TypeError, AttributeError):
-                # Skip objects that don't allow attribute modification
-                pass
-            return obj
-
-        return obj
+        memo[key] = moved
+        return moved
 
     return cast(ModelInputT, _move(inputs))
 
