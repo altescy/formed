@@ -11,6 +11,7 @@ from typing_extensions import Self
 
 from formed.integrations.flax import (
     BaseFlaxModel,
+    DataParallelDistributor,
     DefaultFlaxTrainingEngine,
     EarlyStoppingCallback,
     EvaluationCallback,
@@ -165,6 +166,68 @@ def test_jit_preserves_fitted_converters_on_the_model() -> None:
             assert step(model, i) == i + 1
             assert model.dm.label.occurrences == counts
             numpy.testing.assert_array_equal(model.dm.label.distribution, distribution)
+
+
+def test_gather_combines_predictions_and_averages_scalar_loss() -> None:
+    distributor = DataParallelDistributor(num_devices=2)
+    output = RegressorOutput(jax.numpy.arange(12).reshape(2, 3, 2), jax.numpy.array([1.0, 3.0]))
+    combined = distributor.gather(output)
+    numpy.testing.assert_array_equal(combined.predictions, numpy.arange(12).reshape(6, 2))
+    assert combined.loss == 2.0
+
+
+@pytest.mark.skipif(jax.local_device_count() < 2, reason="Requires two local JAX devices")
+def test_parallel_trainer_preserves_example_order_and_batch_metadata() -> None:
+    class Model(BaseFlaxModel[RegressionDataModule[AsBatch], RegressorOutput]):
+        def __init__(self) -> None:
+            self.weight = nnx.Param(jax.numpy.ones(()))
+
+        def __call__(self, inputs: RegressionDataModule[AsBatch], params: None = None) -> RegressorOutput:
+            assert len(inputs) == 4
+            assert inputs.features.shape[0] == 2
+            predictions = jax.numpy.asarray(inputs.features[:, 0]) * self.weight[...]
+            return RegressorOutput(predictions, predictions.mean())
+
+    class Evaluator(RegressionEvaluator):
+        def update(self, inputs: RegressionDataModule[AsBatch], output: RegressorOutput) -> None:
+            assert len(inputs) == 4
+            numpy.testing.assert_array_equal(output.predictions, inputs.features[:, 0])
+            assert output.loss == 1.5
+            seen.extend(output.predictions.tolist())
+
+        def clone(self) -> Self:
+            return self
+
+    seen: list[float] = []
+    dm = RegressionDataModule(features=TensorTransform(), target=ScalarTransform())
+    loader = DataLoader(sampler=BasicBatchSampler(batch_size=4), collator=dm.batch)
+    trainer = FlaxTrainer(
+        train_dataloader=loader,
+        distributor=DataParallelDistributor(num_devices=2),
+        callbacks=[EvaluationCallback(Evaluator())],
+        max_epochs=1,
+    )
+    rows = [RegressionExample(numpy.array([i], dtype=numpy.float32), float(i)) for i in range(4)]
+    with use_rngs(42):
+        trainer.train(Model(), rows)
+    assert seen == [0, 1, 2, 3]
+
+
+@pytest.mark.skipif(jax.local_device_count() < 2, reason="Requires two local JAX devices")
+def test_parallel_nested_metadata_preserves_collated_size() -> None:
+    class Info(DataModule):
+        id: MetadataTransform
+
+    class Dataset(DataModule):
+        value: ScalarTransform
+        info: Info
+
+    dm = Dataset(value=ScalarTransform(), info=Info(id=MetadataTransform()))
+    inputs = dm.model_inputs(dm.batch([{"value": i, "info": {"id": str(i)}} for i in range(6)]))
+    distributor = DataParallelDistributor(num_devices=2)
+    sizes = distributor.map(lambda x: (len(x), len(x.info), x.value.shape[0]))(distributor.shard(inputs))
+    numpy.testing.assert_array_equal(sizes, [[6, 6], [6, 6], [3, 3]])
+    assert len(inputs.info) == 6
 
 
 def test_model_inputs_exclude_ids_before_jit() -> None:

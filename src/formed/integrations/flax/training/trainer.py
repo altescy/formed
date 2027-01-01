@@ -327,10 +327,10 @@ class FlaxTrainer(
                                 sharded_inputs = self._distributor.shard(self._batch_to_inputs(batch))
                                 replicated_state = self._distributor.replicate(state)
 
-                                replicated_state, replicated_output = train_step(sharded_inputs, replicated_state, self)
+                                replicated_state, sharded_output = train_step(sharded_inputs, replicated_state, self)
 
                                 state = self._distributor.unreplicate(replicated_state)
-                                output = self._distributor.unreplicate(replicated_output)
+                                output = self._distributor.gather(sharded_output)
                                 assert state is not None
 
                                 update_metrics(evaluators, batch, output)
