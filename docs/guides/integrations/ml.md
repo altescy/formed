@@ -178,7 +178,10 @@ A batch can contain more information than the model needs. For example,
 and a `Sequence[str]` on the batch. Use `ml.Extra` only when the value can
 actually be absent.
 
-Define `model_inputs` once on the data module, as in the example above.
+Define a zero-argument instance method `model_inputs` on the batch, as in
+the example above. This follows the `SupportsModelInputs` protocol in
+`formed.common.training`. To use a standalone function that takes the batch
+as its argument, pass it explicitly as `batch_to_inputs`.
 Annotating `self` with `AsBatch` lets the type checker catch calls on the
 converter or a single instance. Use the method's return type
 (`TextClassifierInput` here) as the first type argument of `BaseFlaxModel`

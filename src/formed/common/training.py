@@ -2,19 +2,23 @@
 
 from collections.abc import Callable, Mapping
 from enum import IntEnum
-from typing import Protocol, Self, TypeVar, overload
+from typing import Protocol, TypeVar, overload, runtime_checkable
 
 _BatchT = TypeVar("_BatchT")
-_ModelInputT = TypeVar("_ModelInputT")
+_ModelInputT_co = TypeVar("_ModelInputT_co", covariant=True)
 
 
-class _SupportsModelInputs(Protocol[_ModelInputT]):
+@runtime_checkable
+class SupportsModelInputs(Protocol[_ModelInputT_co]):
+    """A batch that selects the inputs consumed by the model."""
+
+    # Describe the bound callable so methods and callable attributes agree at runtime.
     @property
-    def model_inputs(self) -> Callable[[], _ModelInputT] | Callable[[Self], _ModelInputT]: ...
+    def model_inputs(self) -> Callable[[], _ModelInputT_co]: ...
 
 
 @overload
-def default_model_inputs(batch: _SupportsModelInputs[_ModelInputT]) -> _ModelInputT: ...
+def default_model_inputs(batch: SupportsModelInputs[_ModelInputT_co]) -> _ModelInputT_co: ...
 
 
 @overload
@@ -23,9 +27,12 @@ def default_model_inputs(batch: _BatchT) -> _BatchT: ...
 
 def default_model_inputs(batch: object) -> object:
     """Use the batch's model_inputs method when defined, otherwise pass it through."""
-    # Access the class so both instance methods and static converters take the batch once.
-    convert = getattr(type(batch), "model_inputs", None)
-    return convert(batch) if callable(convert) else batch
+    # A runtime protocol can also match a data field with the same name.
+    if isinstance(batch, SupportsModelInputs):
+        convert = batch.model_inputs
+        if callable(convert):
+            return convert()
+    return batch
 
 
 class EarlyStoppingDecision(IntEnum):

@@ -2,12 +2,13 @@
 
 # pyright: reportUnnecessaryTypeIgnoreComment=error
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple, Self, assert_type
 
 import torch
 
+from formed.common.training import default_model_inputs
 from formed.integrations import flax as fl
 from formed.integrations import ml
 from formed.integrations import torch as ft
@@ -25,9 +26,8 @@ class Batch(NamedTuple):
 
 
 class AutoBatch(Batch):
-    @staticmethod
-    def model_inputs(batch: "AutoBatch") -> Inputs:
-        return Inputs(batch.values)
+    def model_inputs(self) -> Inputs:
+        return Inputs(self.values)
 
 
 def collate(items: Sequence[int]) -> Batch:
@@ -63,6 +63,32 @@ class Evaluator:
 
     def clone(self) -> Self:
         return self
+
+
+def test_model_inputs_uses_bound_callable() -> None:
+    @dataclass
+    class WithConverter:
+        model_inputs: Callable[[], int]
+
+    class WithProperty:
+        @property
+        def model_inputs(self) -> Callable[[], int]:
+            return lambda: 2
+
+    from_field = default_model_inputs(WithConverter(lambda: 1))
+    from_property = default_model_inputs(WithProperty())
+    assert_type(from_field, int)
+    assert_type(from_property, int)
+    assert (from_field, from_property) == (1, 2)
+
+
+def test_model_inputs_data_field_is_not_a_converter() -> None:
+    @dataclass
+    class Record:
+        model_inputs: str = "metadata"
+
+    record = Record()
+    assert default_model_inputs(record) is record
 
 
 def test_torch_projection_preserves_batches_for_metrics_and_predictions() -> None:
@@ -138,11 +164,12 @@ if TYPE_CHECKING:
         assert_type(batch.id, Sequence[str])
         assert_type(batch.note, Sequence[str] | None)
         assert_type(batch.model_inputs(), Inputs)
+        assert_type(default_model_inputs(batch), Inputs)
         instance.model_inputs()  # pyright: ignore[reportAttributeAccessIssue]
 
     def check_default(
         loader: ml.DataLoader[dict[str, str], Samples[AsBatch]],
-        static_loader: ml.DataLoader[int, AutoBatch],
+        auto_loader: ml.DataLoader[int, AutoBatch],
         flax_model: fl.BaseFlaxModel[Inputs, int],
         full_batch_model: fl.BaseFlaxModel[Samples[AsBatch], int],
         torch_model: Model,
@@ -153,10 +180,10 @@ if TYPE_CHECKING:
         trainer.train(full_batch_model, [])  # pyright: ignore[reportArgumentType]
         full_batch = fl.FlaxTrainer(train_dataloader=loader, batch_to_inputs=lambda batch: batch)
         full_batch.train(full_batch_model, [])
-        torch_trainer = ft.TorchTrainer(train_dataloader=static_loader)
+        torch_trainer = ft.TorchTrainer(train_dataloader=auto_loader)
         assert_type(torch_trainer, ft.TorchTrainer[int, AutoBatch, Inputs, Any, None])
         torch_trainer.train(torch_model, [1])
-        evaluate_torch_model(torch_model, Evaluator(), [1], static_loader)
+        evaluate_torch_model(torch_model, Evaluator(), [1], auto_loader)
 
     # CI checks these with Pyright. An expected error disappearing also fails the test.
     def check_types(
