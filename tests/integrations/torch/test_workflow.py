@@ -423,6 +423,7 @@ class TestEvaluateTorchModel:
             collator=datamodule.batch,
         )
 
+        assert datamodule.label is not None
         model = SimpleTextClassifier(
             num_classes=datamodule.label.num_labels,
             vocab_size=datamodule.text.surfaces.vocab_size,
@@ -503,6 +504,7 @@ class TestPredictStep:
             collator=datamodule.batch,
         )
 
+        assert datamodule.label is not None
         model = SimpleTextClassifier(
             num_classes=datamodule.label.num_labels,
             vocab_size=datamodule.text.surfaces.vocab_size,

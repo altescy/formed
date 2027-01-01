@@ -153,12 +153,37 @@ The ML integration provides special field descriptors for common patterns:
 
 - **`Extra`**: Marks fields that may be absent in some contexts (e.g., labels during inference)
   - Use `Extra[SomeTransform]` to declare optional fields
-  - Fields marked with `Extra` can be omitted from input data without errors
+  - The converter exposes the configured transform or `None`.
+  - Within a batch each extra field must be present for every item or absent for every item.
+    If all values are missing the batch field is `None`. Mixed presence raises a
+    `ValueError` identifying the field. Group examples by label availability
+    when training on a mix of labeled and unlabeled data.
   - Example: `label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()`
 
-- **`Param`**: Marks fields that should not be transformed (passed through as-is)
-  - Use `Param` for metadata or configuration that doesn't need transformation
-  - These fields bypass the transformation pipeline
+- **`Param[T]`** holds configuration or a dependency used by the converter.
+  Its type is `T` on the converter. On instances and batches,
+  both its type and value are `None`. Changes to a parameter do not become
+  part of the JIT cache key through the input data.
+  - Declare a default with `scale: ml.Param[int] = ml.Param.default(2)`.
+    For a fresh value per converter, use
+    `dataclasses.field(default_factory=ml.Param.default_factory(factory))`.
+  - A transform passed as a parameter is a dependency. To apply it to each
+    example and include it in training, declare the transform directly or
+    wrap an optional transform in `Extra`.
+  - Use `MetadataTransform` for per-example values such as IDs.
+
+For example, `Tokenizer.analyzer` is a parameter. Pass the analyzer directly
+to the constructor. The converter also uses it to reconstruct text from a batch.
+
+```python
+tokenizer = ml.Tokenizer(analyzer=ml.CharacterTextAnalyzer())
+with tokenizer.train():
+    instance = tokenizer.instance("abc")
+batch = tokenizer.batch([instance])
+
+assert instance.analyzer is batch.analyzer is None
+assert tokenizer.reconstruct(batch) == ["abc"]
+```
 
 ## Metrics
 

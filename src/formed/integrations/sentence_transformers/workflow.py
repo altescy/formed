@@ -184,7 +184,6 @@ def train_sentence_transformer(
 
 with suppress(ImportError):
     from formed.integrations.ml import (
-        Param,
         TensorSequenceTransform,
         TensorTransform,
         TokenCharactersIndexer,
@@ -258,6 +257,6 @@ with suppress(ImportError):
             characters=characters,
             text_vector=text_vector,
             token_vectors=token_vectors,
-            analyzer=Param.cast(analyzer),
+            analyzer=analyzer,
             accessor=accessor,
         )

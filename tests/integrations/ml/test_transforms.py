@@ -1,7 +1,7 @@
 import dataclasses
 import string
 from collections.abc import Sequence
-from typing import Any, Generic, Optional, Union
+from typing import Annotated, Any, Generic, Optional, Union, assert_type
 
 import numpy
 import pytest
@@ -17,6 +17,7 @@ from formed.integrations.ml import (
     MetadataTransform,
     Param,
     PunktTextAnalyzer,
+    ScalarTransform,
     TextIndexer,
     Tokenizer,
     TokenSequenceIndexer,
@@ -40,6 +41,120 @@ TextTransformT = TypeVar(
     default=Any,
     covariant=True,
 )
+
+
+def test_transform_defaults_are_bound_to_each_converter() -> None:
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]"]):
+        id: MetadataTransform[dict, str] = MetadataTransform()
+        label: LabelIndexer = LabelIndexer()
+        note: Extra[MetadataTransform[dict, str]] = Extra.default(MetadataTransform())
+
+    dm = Sample()
+    other = Sample(id=MetadataTransform(accessor="key"))
+    assert_type(dm.id, MetadataTransform[dict, str])
+    assert dm.label is not other.label
+    with dm.train():
+        instance = dm.instance({"id": "a", "label": "train"})
+    assert_type(instance.id, str)
+    assert instance.id == "a" and instance.note is None
+    assert not other.label.labels
+    with other.train():
+        assert other.instance({"key": "b", "label": "test"}).id == "b"
+    batch = dm.batch([instance])
+    assert_type(batch.id, Sequence[str])
+    assert batch.id == ["a"]
+
+
+def test_params_are_available_only_on_the_converter() -> None:
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]"]):
+        scale: Param[int] = Param.default(2)
+        name: Param[str | None] = Param.default(None)
+        value: ScalarTransform
+
+    dm = Sample(scale=3, name="train", value=ScalarTransform())
+    instance = dm.instance({"value": 1})
+    batch = dm.batch([instance])
+    assert_type(dm.scale, int)
+    assert_type(dm.name, str | None)
+    assert_type(instance.scale, None)
+    assert_type(batch.scale, None)
+    assert instance.scale is batch.scale is None
+    assert instance.name is batch.name is None
+    assert dm.scale == 3 and dm.name == "train"
+    assert Sample(value=ScalarTransform()).scale == 2
+
+
+def test_param_transform_is_never_bound_or_trained() -> None:
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]"]):
+        helper: Param[ScalarTransform]
+        value: ScalarTransform
+
+    helper = ScalarTransform()
+    dm = Sample(helper=helper, value=ScalarTransform())
+    assert_type(dm.helper, ScalarTransform)
+    assert dm.helper is helper
+    assert set(dm.__field_transforms__) == {"value"}
+    with dm.train():
+        assert dm.value._training and not helper._training
+        instance = dm.instance({"value": 1})
+    batch = dm.batch([instance])
+    assert_type(instance.helper, None)
+    assert_type(batch.helper, None)
+    assert instance.helper is batch.helper is None
+    assert helper._field_name is None
+
+
+def test_deferred_annotations_and_inherited_markers() -> None:
+    class Parent(DataModule):
+        value: ScalarTransform
+
+    Parent(value=ScalarTransform())
+
+    class LocalId(MetadataTransform[dict, str]):
+        pass
+
+    class Sample(Parent):
+        tag: "Extra[LocalId]" = Extra.default()
+        scale: "Annotated[Param[int], 'scale']" = Param.default(2)
+
+    dm = Sample(value=ScalarTransform(), tag=LocalId())
+    assert dm.batch([{"value": 1}]).tag is None
+    batch = dm.batch([{"value": 1, "tag": "a"}])
+    assert dm.scale == 2 and batch.scale is None
+
+
+def test_annotated_markers_preserve_mode_types() -> None:
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]"]):
+        name: Annotated[Param[str], "configuration"]
+        tag: Annotated[Extra[MetadataTransform[dict, str]], "optional id"] = Extra.default()
+
+    dm = Sample(name="train", tag=MetadataTransform())
+    instance = dm.instance({})
+    batch = dm.batch([instance])
+    assert_type(dm.name, str)
+    assert_type(instance.name, None)
+    assert_type(batch.name, None)
+    assert_type(batch.tag, Sequence[str] | None)
+    assert dm.name == "train"
+    assert instance.name is batch.name is None
+    assert batch.tag is None
+    assert dm.batch([{"tag": "a"}]).tag == ["a"]
+
+
+def test_extra_requires_consistent_presence_within_a_batch() -> None:
+    class Sample(DataModule):
+        id: Extra[MetadataTransform] = Extra.default()
+        label: Extra[ScalarTransform] = Extra.default()
+
+    dm = Sample(id=MetadataTransform(), label=ScalarTransform())
+    missing = dm.batch([{}, {}])
+    assert missing.id is None and missing.label is None
+    present = dm.batch([{"id": "x", "label": 0}, {"id": "y", "label": 1}])
+    assert present.id == ["x", "y"]
+    numpy.testing.assert_array_equal(present.label, [0, 1])
+    for field in ("id", "label"):
+        with pytest.raises(ValueError, match=f"Extra field '{field}' is missing for 1 of 2"):
+            dm.batch([{}, {field: 1}])
 
 
 def test_character_text_analyzer_round_trip() -> None:
@@ -95,7 +210,7 @@ def test_text_indexer_reconstructs_text_with_analyzer() -> None:
 
 def test_tokenizer_reconstructs_surfaces_with_analyzer() -> None:
     tokenizer = Tokenizer(
-        analyzer=Param.cast(CharacterTextAnalyzer()),
+        analyzer=CharacterTextAnalyzer(),
         surfaces=TokenSequenceIndexer(),
     )
     with tokenizer.train():
