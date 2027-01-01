@@ -124,7 +124,7 @@ A single DataModule class describes four views of the same fields.
 
 | Mode | How to obtain it | Fields |
 | --- | --- | --- |
-| `AsConverter` | Construct the data module | Configured transforms |
+| `AsConverter` | Construct the data module | Configured transforms and parameters |
 | `AsInstance` | `datamodule.instance(example)` | Values for a single example |
 | `AsBatch` | `datamodule.batch(instances)` | Batched values including metadata |
 | `AsModelInput` | `datamodule.model_inputs(batch)` | Batched values with metadata set to `None` |
@@ -180,13 +180,31 @@ The ML integration provides special field descriptors for common patterns:
     when training on a mix of labeled and unlabeled data.
   - Example: `label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()`
 
-- **`Param`** holds configuration shared by all examples.
-  - A value such as `scale: ml.Param[int] = ml.Param.default(2)` stays available
-    in every mode. JAX treats the configuration as static, so keep it stable
-    while using a compiled function.
-  - A transform supplied as a parameter follows the same mode changes as a
-    directly declared transform. Use `Extra` for an optional transform.
+- **`Param[T]`** holds configuration or a dependency used by the converter.
+  Its type is `T` on the converter. On instances, batches and model inputs,
+  both its type and value are `None`. Changes to a parameter do not become
+  part of the JIT cache key through the input data.
+  - Declare a default with `scale: ml.Param[int] = ml.Param.default(2)`.
+    For a fresh value per converter, use
+    `dataclasses.field(default_factory=ml.Param.default_factory(factory))`.
+  - A transform passed as a parameter is a dependency. To apply it to each
+    example and include it in training, declare the transform directly or
+    wrap an optional transform in `Extra`.
   - Use `MetadataTransform` for per-example values such as IDs.
+
+For example, `Tokenizer.analyzer` is a parameter. Pass the analyzer directly
+to the constructor. The converter also uses it to reconstruct text from a batch.
+
+```python
+tokenizer = ml.Tokenizer(analyzer=ml.CharacterTextAnalyzer())
+with tokenizer.train():
+    instance = tokenizer.instance("abc")
+batch = tokenizer.batch([instance])
+inputs = tokenizer.model_inputs(batch)
+
+assert instance.analyzer is batch.analyzer is inputs.analyzer is None
+assert tokenizer.reconstruct(batch) == ["abc"]
+```
 
 ### Batch metadata and model inputs
 

@@ -199,26 +199,37 @@ if TYPE_CHECKING:
         words: Collect[str]
         optional: ml.Extra[Collect[int]] = ml.Extra.default()
         param: ml.Param[Collect[str]]
-        general: ml.Param[ml.BaseTransform[dict, str, str, Sequence[str]]]
+        limit: ml.Param[int] = ml.Param.default(10)
+
+    def check_param_modes(dm: Custom[DataModuleModeT], data: Custom[AsBatch | AsModelInput]) -> None:
+        assert_type(dm.limit, int | None)
+        assert_type(data.limit, None)
 
     def check_custom_transform(dm: Custom, batch: Custom[AsBatch]) -> None:
-        Custom(words=dm.words, param=None, general=dm.general)  # pyright: ignore[reportArgumentType]
+        Custom(words=dm.words, param=dm.param, limit=3)
+        Custom(words=dm.words, param=None)  # pyright: ignore[reportArgumentType]
+        Custom(words=dm.words, param=dm.param, limit="3")  # pyright: ignore[reportArgumentType]
+        assert_type(dm.param, Collect[str])
+        assert_type(dm.limit, int)
+        assert_type(dm.instance({}).limit, None)
         assert_type(dm.words, Collect[str])
         assert_type(dm.optional, Collect[int] | None)
         assert_type(batch.words, Sequence[str])
         assert_type(batch.optional, Sequence[int] | None)
-        assert_type(batch.param, Sequence[str])
-        assert_type(batch.general, Sequence[str])
+        assert_type(batch.param, None)
+        assert_type(batch.limit, None)
         inputs = dm.model_inputs(batch)
         assert_type(inputs.words, Sequence[str])
         assert_type(inputs.optional, Sequence[int] | None)
-        assert_type(inputs.param, Sequence[str])
-        assert_type(inputs.general, Sequence[str] | ml.DataModule[AsModelInput] | None)
+        assert_type(inputs.param, None)
+        assert_type(inputs.limit, None)
+        inputs.param.batch([])  # pyright: ignore[reportAttributeAccessIssue]
+        batch.limit = 3  # pyright: ignore[reportAttributeAccessIssue]
         inputs.optional[0]  # pyright: ignore[reportOptionalSubscript]
         dm.words = ml.MetadataTransform()  # pyright: ignore[reportAttributeAccessIssue]
 
     class Mixed(ml.DataModule[DataModuleModeT, dict, "Mixed[AsInstance]", "Mixed[AsBatch]", "Mixed[AsModelInput]"]):
-        tag: ml.Param[ml.MetadataTransform[dict, str] | ml.ScalarTransform]
+        tag: ml.MetadataTransform[dict, str] | ml.ScalarTransform
         item: ml.Extra[Fields | ml.ScalarTransform] = ml.Extra.default()
 
     def check_union(inputs: Mixed[AsModelInput]) -> None:

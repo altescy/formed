@@ -131,9 +131,9 @@ def test_model_inputs_preserve_nested_type_arguments() -> None:
 
     class Pair(DataModule[DataModuleModeT, dict, "Pair[AsInstance]", "Pair[AsBatch]", "Pair[AsModelInput]"]):
         left: Item[AsConverter, int]
-        right: Param[Item[AsConverter, str]]
+        right: Item[AsConverter, str]
         other: Extra[Item[AsConverter, int]] = Extra.default()
-        source: Param[Source]
+        source: Source
 
     dm = Pair(
         left=Item(id=MetadataTransform(), value=ScalarTransform()),
@@ -165,15 +165,16 @@ def test_model_inputs_project_each_transform_in_a_union() -> None:
         id: MetadataTransform[dict, str]
 
     class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
-        source: Param[ScalarTransform | MetadataTransform[dict, str]]
+        source: ScalarTransform | MetadataTransform[dict, str]
         field: Extra[Item | ScalarTransform] = Extra.default()
 
     dm = Sample(source=MetadataTransform(), field=Item(id=MetadataTransform()))
     batch = dm.batch([{"source": "train", "field": {"id": "a"}}])
     inputs = dm.model_inputs(batch)
-    assert_type(inputs.source, numpy.ndarray | None)
+    source = inputs.source
+    assert_type(source, numpy.ndarray | None)
     assert_type(inputs.field, Item[AsModelInput] | numpy.ndarray | None)
-    assert inputs.source is None
+    assert source is None
     assert isinstance(inputs.field, Item)
     assert_type(inputs.field.id, None)
     assert inputs.field.id is None
@@ -186,49 +187,49 @@ def test_model_inputs_project_each_transform_in_a_union() -> None:
     assert inputs.source is batch.source and inputs.field is batch.field
 
 
-def test_params_keep_configuration_values_in_all_modes() -> None:
+def test_params_are_available_only_on_the_converter() -> None:
     class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
         scale: Param[int] = Param.default(2)
         name: Param[str | None] = Param.default(None)
-        value: Param[ScalarTransform]
+        value: ScalarTransform
 
-    dm = Sample(scale=3, value=ScalarTransform())
+    dm = Sample(scale=3, name="train", value=ScalarTransform())
     instance = dm.instance({"value": 1})
     batch = dm.batch([instance])
     inputs = dm.model_inputs(batch)
     assert_type(dm.scale, int)
-    assert_type(instance.scale, int)
-    assert_type(batch.scale, int)
-    assert_type(inputs.scale, int)
-    assert_type(inputs.name, str | None)
-    assert_type(inputs.value, numpy.ndarray)
-    assert instance.scale == batch.scale == inputs.scale == 3
-    assert inputs.name is None
+    assert_type(dm.name, str | None)
+    assert_type(instance.scale, None)
+    assert_type(batch.scale, None)
+    assert_type(inputs.scale, None)
+    assert_type(inputs.name, None)
+    assert instance.scale is batch.scale is inputs.scale is None
+    assert instance.name is batch.name is inputs.name is None
+    assert dm.scale == 3 and dm.name == "train"
     assert inputs.value is batch.value
-    with pytest.raises(TypeError, match="value"):
-        Sample(value=None).batch([{}])  # pyright: ignore[reportArgumentType]
+    assert Sample(value=ScalarTransform()).scale == 2
 
 
-def test_params_can_mix_transforms_and_configuration() -> None:
+def test_param_transform_is_never_bound_or_trained() -> None:
     class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
-        value: Param[ScalarTransform | None]
-        source: Param[MetadataTransform[dict, str] | int]
+        helper: Param[ScalarTransform]
+        value: ScalarTransform
 
-    dm = Sample(value=ScalarTransform(), source=MetadataTransform())
-    instance = dm.instance({"value": 1, "source": "train"})
+    helper = ScalarTransform()
+    dm = Sample(helper=helper, value=ScalarTransform())
+    assert_type(dm.helper, ScalarTransform)
+    assert dm.helper is helper
+    assert set(dm.__field_transforms__) == {"value"}
+    with dm.train():
+        assert dm.value._training and not helper._training
+        instance = dm.instance({"value": 1})
     batch = dm.batch([instance])
     inputs = dm.model_inputs(batch)
-    assert_type(instance.value, float | None)
-    assert_type(instance.source, str | int)
-    assert_type(batch.value, numpy.ndarray | None)
-    assert_type(batch.source, Sequence[str] | int)
-    assert_type(inputs.value, numpy.ndarray | None)
-    assert_type(inputs.source, int | None)
-    assert inputs.value is batch.value and inputs.source is None
-
-    config = Sample(value=None, source=42)
-    inputs = config.model_inputs(config.batch([{}]))
-    assert inputs.value is None and inputs.source == 42
+    assert_type(instance.helper, None)
+    assert_type(batch.helper, None)
+    assert_type(inputs.helper, None)
+    assert instance.helper is batch.helper is inputs.helper is None
+    assert helper._field_name is None
 
 
 def test_deferred_annotations_and_inherited_markers() -> None:
@@ -248,20 +249,33 @@ def test_deferred_annotations_and_inherited_markers() -> None:
     assert dm.batch([{"value": 1}]).tag is None
     batch = dm.batch([{"value": 1, "tag": "a"}])
     assert batch.tag == ["a"] and dm.model_inputs(batch).tag is None
-    assert batch.scale == 2
+    assert dm.scale == 2 and batch.scale is None
 
 
-def test_jax_keeps_param_configuration_static() -> None:
+def test_jax_excludes_converter_parameters() -> None:
     jax = pytest.importorskip("jax")
 
     class Sample(DataModule):
         name: "Param[str]" = Param.default("train")
+        scale: Param[int] = dataclasses.field(init=False, default=Param.default(2))
         value: ScalarTransform
 
     dm = Sample(value=ScalarTransform())
     inputs = dm.model_inputs(dm.batch([{"value": 1}]))
     assert jax.tree_util.tree_leaves(inputs) == [inputs.value]
-    assert jax.jit(lambda x: x)(inputs).name == "train"
+    traces = []
+
+    @jax.jit
+    def step(x):
+        traces.append(x.name)
+        return x
+
+    assert dm.scale == 2 and inputs.scale is None
+    result = step(inputs)
+    assert result.name is result.scale is None
+    other = Sample(name="test", value=ScalarTransform())
+    assert step(other.model_inputs(other.batch([{"value": 2}]))).name is None
+    assert traces == [None]
 
 
 def test_model_inputs_respect_concrete_transform_with_an_abstract_annotation() -> None:
@@ -562,13 +576,18 @@ def test_text_indexer_reconstructs_text_with_analyzer() -> None:
 
 def test_tokenizer_reconstructs_surfaces_with_analyzer() -> None:
     tokenizer = Tokenizer(
-        analyzer=Param.cast(CharacterTextAnalyzer()),
+        analyzer=CharacterTextAnalyzer(),
         surfaces=TokenSequenceIndexer(),
     )
     with tokenizer.train():
         instances = [tokenizer.instance("abc"), tokenizer.instance("xyz")]
     batch = tokenizer.batch(instances)
 
+    assert_type(instances[0].analyzer, None)
+    assert_type(batch.analyzer, None)
+    inputs = tokenizer.model_inputs(batch)
+    assert_type(inputs.analyzer, None)
+    assert instances[0].analyzer is batch.analyzer is inputs.analyzer is None
     assert tokenizer.reconstruct(batch) == ["abc", "xyz"]
 
 

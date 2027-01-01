@@ -438,7 +438,8 @@ class Tokenizer(
         surfaces: Required token sequence indexer for surface forms (words).
         postags: Optional indexer for part-of-speech tags.
         characters: Optional character-level indexer for tokens.
-        analyzer: Text analyzer providing analysis, tokenization, and detokenization.
+        analyzer: Converter parameter used by instance() and reconstruct().
+            Instances, batches and model inputs expose None.
 
     Examples:
         >>> # Basic tokenization
