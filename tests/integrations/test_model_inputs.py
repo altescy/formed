@@ -2,8 +2,9 @@
 
 # pyright: reportUnnecessaryTypeIgnoreComment=error
 
+from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple, Self, assert_type
 
 import torch
@@ -123,6 +124,23 @@ def test_torch_projection_preserves_batches_for_metrics_and_predictions() -> Non
         [9, 10], loader, model, lambda batch, output: [output["loss"].item()], batch_to_inputs=override, device="cpu"
     )
     assert list(losses) == [model.bias.square().item()]
+
+
+def test_device_transfer_preserves_container_types_and_uninitialized_fields() -> None:
+    @dataclass
+    class Features:
+        values: torch.Tensor
+        cache: torch.Tensor = field(init=False)
+
+    features = Features(torch.ones(2))
+    counts = Counter({"a": 1})
+    shape = torch.Size([2, 3])
+    moved, moved_counts, moved_shape = move_to_device((features, counts, shape), "meta")
+    assert moved.values.device.type == "meta"
+    assert features.values.device.type == "cpu"
+    assert not hasattr(moved, "cache")
+    assert isinstance(moved_counts, Counter) and moved_counts == counts
+    assert isinstance(moved_shape, torch.Size) and moved_shape == shape
 
 
 def test_device_transfer_does_not_mutate_shared_batch() -> None:

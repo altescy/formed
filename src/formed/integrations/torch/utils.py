@@ -10,6 +10,8 @@ import numpy
 import torch
 import torch.nn.functional as F
 
+from formed.common.typeutils import is_namedtuple
+
 from .context import get_device
 from .types import ModelInputT, TensorCompatible
 
@@ -136,14 +138,21 @@ def move_to_device(inputs: ModelInputT, device: Optional[Union[torch.device, str
         elif isinstance(obj, dict):
             moved = copy(obj)
             memo[key] = moved
-            moved.update((k, _move(v)) for k, v in obj.items())
+            # Subclasses such as Counter implement additive update semantics.
+            for name, value in obj.items():
+                moved[name] = _move(value)
         elif isinstance(obj, list):
             moved = copy(obj)
             memo[key] = moved
             moved[:] = [_move(v) for v in obj]
         elif isinstance(obj, tuple):
             items = tuple(_move(v) for v in obj)
-            moved = type(obj)(*items) if hasattr(obj, "_fields") else items
+            if all(before is after for before, after in zip(obj, items)):
+                moved = obj
+            elif is_namedtuple(obj):
+                moved = type(obj)(*items)
+            else:
+                moved = type(obj)(items)
         elif dataclasses.is_dataclass(obj) or hasattr(obj, "__dict__"):
             moved = copy(obj)
             memo[key] = moved
@@ -151,7 +160,7 @@ def move_to_device(inputs: ModelInputT, device: Optional[Union[torch.device, str
                 return obj
             names = (field.name for field in dataclasses.fields(obj)) if dataclasses.is_dataclass(obj) else vars(obj)
             for name in names:
-                if not name.startswith("__"):
+                if not name.startswith("__") and hasattr(obj, name):
                     object.__setattr__(moved, name, _move(getattr(obj, name)))
         else:
             return obj
