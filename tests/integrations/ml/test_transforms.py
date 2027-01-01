@@ -50,7 +50,6 @@ def test_jax_separates_batch_metadata_from_static_fields() -> None:
         __is_metadata__ = True
 
     class Scale(MetadataTransform[Any, int]):
-        __is_metadata__ = False
         __is_static__ = True
 
         def batch(self, batch: Sequence[int], /) -> tuple[int, ...]:
@@ -86,6 +85,27 @@ def test_jax_separates_batch_metadata_from_static_fields() -> None:
     assert traces == [2, 4]
     assert first.sample.id == ["a"]
     numpy.testing.assert_array_equal(first.timestamp, [10])
+
+
+def test_jax_preserves_nested_metadata_converter_but_omits_its_values() -> None:
+    jax = pytest.importorskip("jax")
+
+    class Metadata(DataModule):
+        __is_metadata__ = True
+        timestamp: ScalarTransform
+
+    class Sample(DataModule):
+        info: Metadata
+        value: ScalarTransform
+
+    dm = Sample(info=Metadata(timestamp=ScalarTransform()), value=ScalarTransform())
+    rebuilt = jax.tree_util.tree_map(lambda x: x, dm)
+    row = {"info": {"timestamp": 10}, "value": 2}
+    instance = rebuilt.instance(row)
+    batch = rebuilt.batch([instance])
+    numpy.testing.assert_array_equal(batch.info.timestamp, [10])
+    assert jax.tree_util.tree_map(lambda x: x, instance).info is None
+    assert jax.tree_util.tree_map(lambda x: x, batch).info is None
 
 
 def test_character_text_analyzer_round_trip() -> None:

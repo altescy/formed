@@ -36,10 +36,15 @@ class MyDataModule(ml.DataModule):
 ```
 
 For a custom transform, set `__is_metadata__ = True` on its class to get the
-same behavior. This applies to all JAX pytree operations, including
-`jax.tree.map`, and works for nested data modules and `Extra` fields.
+same behavior. JAX pytree operations such as `jax.tree.map` omit metadata
+values from instances and batches, including nested data modules and
+`Extra` fields. A model can keep a data module for preparing new batches.
+Its transforms survive an `nnx.jit` call.
+
 Use `__is_static__ = True` for hashable values used by the compiled function.
-Changes to static values or input shapes can trigger recompilation.
+This takes precedence over `__is_metadata__`, including when inherited from
+`MetadataTransform`. Changes to static values or input shapes can trigger
+recompilation.
 
 ## Training metrics
 

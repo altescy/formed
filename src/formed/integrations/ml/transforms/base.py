@@ -130,9 +130,10 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
 
     Note:
         - If JAX is not installed, this function does nothing.
-        - Fields marked with __is_metadata__ are omitted from the tree and
-          reconstructed as None, even if they are required constructor arguments.
-        - Fields marked with __is_static__ or JAX_STATIC_FIELD become meta_fields.
+        - Fields marked with __is_static__ or JAX_STATIC_FIELD are static, even
+          when the transform inherits __is_metadata__.
+        - Metadata values are reconstructed as None. The transforms themselves
+          are preserved when JAX rebuilds a converter.
         - Fields with init=False and not marked as Param are dropped.
         - Registration is idempotent; registering twice has no effect.
         - If the class is a DataModule, recursively registers nested dataclasses.
@@ -163,10 +164,10 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
             field_class = _find_dataclass_field(field.type)
             if field_class is not None and getattr(cls, "__is_datamodule__", False):
                 register_dataclass(field_class)
-            if getattr(field_class, "__is_metadata__", False):
-                metadata_fields.append(field.name)
-            elif field.metadata.get(JAX_STATIC_FIELD, False) or getattr(field_class, "__is_static__", False):
+            if field.metadata.get(JAX_STATIC_FIELD, False) or getattr(field_class, "__is_static__", False):
                 static_fields.append(field.name)
+            elif getattr(field_class, "__is_metadata__", False):
+                metadata_fields.append(field.name)
             else:
                 data_fields.append(field.name)
 
@@ -174,17 +175,20 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
             # JAX's dataclass registration cannot supply values for omitted required
             # fields. Keep their values out of both the leaves and the JIT cache key.
             keys = [(jax.tree_util.GetAttrKey(name), name) for name in data_fields]
+            aux_fields = static_fields + metadata_fields
 
-            def flatten_with_keys(batch: Any) -> tuple[list[tuple[Any, Any]], tuple[Any, ...]]:
-                children = [(key, getattr(batch, name)) for key, name in keys]
-                return children, tuple(getattr(batch, name) for name in static_fields)
+            def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], tuple[Any, ...]]:
+                children = [(key, getattr(obj, name)) for key, name in keys]
+                static = tuple(getattr(obj, name) for name in static_fields)
+                # NNX also rebuilds converters stored on a model. Preserve their
+                # transforms, but never include per-example values in the cache key.
+                transforms = {}
+                if isinstance(obj, DataModule) and obj.__mode__ in (None, DataModuleMode.AS_CONVERTER):
+                    transforms = obj.__field_transforms__
+                return children, static + tuple(transforms.get(name) for name in metadata_fields)
 
             def unflatten(static: tuple[Any, ...], children: Iterable[Any]) -> Any:
-                return cls(
-                    **dict(zip(data_fields, children)),
-                    **dict(zip(static_fields, static)),
-                    **dict.fromkeys(metadata_fields),
-                )
+                return cls(**dict(zip(data_fields, children)), **dict(zip(aux_fields, static)))
 
             jax.tree_util.register_pytree_with_keys(cls, flatten_with_keys, unflatten)
             return cls
@@ -453,9 +457,10 @@ class BaseTransform(
                   Can be a string (attribute/key name) or a callable.
 
     Class Attributes:
-        __is_static__: If True, indicates the batched value is static for JAX.
+        __is_static__: If True, the batched value is static for JAX. Takes
+            precedence over __is_metadata__.
         __is_metadata__: If True, the value is kept on the original batch and
-            omitted from JAX pytrees. Takes precedence over __is_static__.
+            omitted from JAX pytrees.
         __process_parent__: If True, the accessor receives the entire parent object.
 
     Abstract Methods:

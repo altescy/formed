@@ -119,6 +119,28 @@ def regression_dataset() -> list[RegressionExample]:
     return [RegressionExample(features=X[i], target=y[i]) for i in range(num_samples)]
 
 
+def test_jit_preserves_model_datamodule_metadata_transform() -> None:
+    class WithMetadata(DataModule):
+        id: Extra[MetadataTransform] = Extra.default()
+        value: ScalarTransform
+
+    class Model(nnx.Module):
+        def __init__(self) -> None:
+            self.datamodule = WithMetadata(id=MetadataTransform(accessor="key"), value=ScalarTransform())
+
+    @nnx.jit
+    def predict(model, batch):
+        assert batch.id is None
+        return batch.value + 1
+
+    model = Model()
+    for i in range(2):
+        batch = model.datamodule.batch([{"key": str(i), "value": i}])
+        assert batch.id == [str(i)]
+        numpy.testing.assert_array_equal(predict(model, batch), [i + 1])
+        assert isinstance(model.datamodule.id, MetadataTransform)
+
+
 class TestTrainingWithRegressor:
     class FlaxRegressor(BaseFlaxModel[RegressionDataModule[AsBatch], RegressorOutput]):
         def __init__(self, feature_dim: int) -> None:
