@@ -1,7 +1,8 @@
 import dataclasses
+import pickle
 import string
 from collections.abc import Sequence
-from typing import Annotated, Any, Generic, Optional, Union, assert_type
+from typing import Annotated, Any, ClassVar, Generic, Optional, Union, assert_type, cast
 
 import numpy
 import pytest
@@ -235,6 +236,29 @@ def test_model_inputs_project_each_transform_in_a_union() -> None:
     assert inputs.source is batch.source and inputs.field is batch.field
 
 
+def test_transform_class_attributes_are_not_datamodule_fields() -> None:
+    shared = ScalarTransform()
+    helper = MetadataTransform()
+
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]"]):
+        config: ClassVar[ScalarTransform] = shared
+        deferred: "ClassVar[ScalarTransform]" = shared
+        unannotated = helper
+        value: ScalarTransform = ScalarTransform()
+
+    dm = Sample()
+    assert_type(dm.value, ScalarTransform)
+    assert_type(dm.config, ScalarTransform)
+    assert dm.config is dm.deferred is shared
+    assert dm.unannotated is helper
+    assert shared._field_name is helper._field_name is None
+    assert set(dm.__field_transforms__) == {"value"}
+    assert dm.value is not Sample().value
+    batch = dm.batch([{"value": 3}])
+    assert_type(batch.value, numpy.ndarray)
+    numpy.testing.assert_array_equal(batch.value, [3])
+
+
 def test_params_are_available_only_on_the_converter() -> None:
     class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
         scale: Param[int] = Param.default(2)
@@ -256,6 +280,37 @@ def test_params_are_available_only_on_the_converter() -> None:
     assert dm.scale == 3 and dm.name == "train"
     assert inputs.value is batch.value
     assert Sample(value=ScalarTransform()).scale == 2
+
+
+def test_legacy_param_state_restores_only_converter_configuration() -> None:
+    from formed.integrations.ml.transforms.base import _Unavailable
+
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]"]):
+        scale: Param[int] = Param.default(2)
+        name: Param[str]
+        value: ScalarTransform
+
+    original = Sample(value=ScalarTransform(), scale=3, name="train")
+    dm = Sample.__new__(Sample)
+    dm.__setstate__({"__mode__": None, "value": original.value, "scale": 3, "name": "train"})
+    assert_type(dm.scale, int)
+    assert dm.scale == 3 and dm.name == "train"
+
+    # Older instances used the placeholder for defaults and retained required
+    # parameters, whereas batches stored the placeholder for both.
+    missing = pickle.loads(pickle.dumps(_Unavailable()))
+    instance = dm.instance({"value": 1})
+    instance.__setstate__({"__mode__": DataModuleMode.AS_INSTANCE, "scale": missing, "name": "train"})
+    assert_type(instance.scale, None)
+    assert_type(instance.name, None)
+    assert instance.scale is instance.name is None
+    batch = dm.batch([instance])
+    batch.__setstate__({"__mode__": DataModuleMode.AS_BATCH, "_batch_size": 1, "scale": missing, "name": missing})
+    assert_type(batch.scale, None)
+    assert_type(batch.name, None)
+    assert batch.scale is batch.name is None
+    assert len(batch) == 1
+    numpy.testing.assert_array_equal(batch.value, [1])
 
 
 def test_param_transform_is_never_bound_or_trained() -> None:
@@ -364,6 +419,34 @@ def test_data_mode_is_set_before_post_init_and_survives_replace() -> None:
     assert batch.__mode__ == DataModuleMode.AS_BATCH
     assert inputs.__mode__ == DataModuleMode.AS_MODEL_INPUT
     assert len(batch) == len(inputs) == 1
+
+
+def test_legacy_batch_restores_declared_static_fields_for_jit() -> None:
+    jax = pytest.importorskip("jax")
+
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
+        id: MetadataTransform[dict, str]
+        note: Annotated[Extra[MetadataTransform[dict, str]], "source"] = Extra.default()
+        value: ScalarTransform
+
+    batch = cast(Sample[AsBatch], object.__new__(Sample))
+    batch.__setstate__(
+        {
+            "__mode__": DataModuleMode.AS_BATCH,
+            "_batch_size": 2,
+            "id": ["a", "b"],
+            "note": ["one", "two"],
+            "value": numpy.array([1.0, 2.0]),
+        }
+    )
+    assert_type(batch.id, Sequence[str])
+    assert_type(batch.note, Sequence[str] | None)
+    assert_type(batch.value, numpy.ndarray)
+    restored = jax.jit(lambda x: x)(batch)
+    assert len(restored) == 2
+    assert restored.id == ["a", "b"]
+    assert restored.note == ["one", "two"]
+    numpy.testing.assert_array_equal(restored.value, [1.0, 2.0])
 
 
 def test_legacy_converter_restores_static_fields_for_jit() -> None:
