@@ -173,6 +173,7 @@ if TYPE_CHECKING:
             return Inputs(torch.arange(len(self)))
 
     def check_metadata(dm: Samples) -> None:
+        assert_type(dm.note, ml.MetadataTransform[Any, str] | None)
         instance = dm.instance({"id": "a"})
         assert_type(instance, Samples[AsInstance])
         assert_type(instance.id, str)

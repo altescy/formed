@@ -518,6 +518,7 @@ class TestTrainingWithTextClassifier:
         )
 
         with use_rngs(42):
+            assert datamodule.label is not None
             model = self.TextClassifier(
                 num_classes=datamodule.label.num_labels,
                 embedder=AnalyzedTextEmbedder(

@@ -44,6 +44,22 @@ TextTransformT = TypeVar(
 )
 
 
+def test_extra_requires_consistent_presence_within_a_batch() -> None:
+    class Sample(DataModule):
+        id: Extra[MetadataTransform] = Extra.default()
+        label: Extra[ScalarTransform] = Extra.default()
+
+    dm = Sample(id=MetadataTransform(), label=ScalarTransform())
+    missing = dm.batch([{}, {}])
+    assert missing.id is None and missing.label is None
+    present = dm.batch([{"id": "x", "label": 0}, {"id": "y", "label": 1}])
+    assert present.id == ["x", "y"]
+    numpy.testing.assert_array_equal(present.label, [0, 1])
+    for field in ("id", "label"):
+        with pytest.raises(ValueError, match=f"Extra field '{field}' is missing for 1 of 2"):
+            dm.batch([{}, {field: 1}])
+
+
 def test_jax_preserves_datamodule_modes_and_metadata() -> None:
     jax = pytest.importorskip("jax")
 

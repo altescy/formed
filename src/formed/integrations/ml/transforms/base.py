@@ -206,7 +206,8 @@ class Extra(Generic[_BaseTransformT_co]):
     Extra fields are optional and can be None, which is useful for fields that
     may not be present in all data (e.g., labels in test/inference data).
     When accessed, Extra fields return the transformed value in instance/batch mode,
-    or the transform itself in converter mode.
+    or the configured transform (if any) in converter mode. Each batch must have
+    either all values present or all values absent for a given extra field.
 
     Type Parameters:
         _BaseTransformT_co: The transform type (covariant).
@@ -297,7 +298,7 @@ class Extra(Generic[_BaseTransformT_co]):
         self,
         instance: "DataModule[AsConverter]",
         owner: type["DataModule[AsConverter]"],
-    ) -> _BaseTransformT_co: ...
+    ) -> _BaseTransformT_co | None: ...
 
     def __get__(
         self,
@@ -938,7 +939,10 @@ class DataModule(
             - Can only be called in `AsConverter` mode
             - Automatically converts raw data to instances if needed
             - Returns a new `DataModule` with `mode=AsBatch`
-            - Extra fields are `None` if all instances have None for that field
+            - Extra fields must be present for every instance or absent for the entire batch.
+
+        Raises:
+            ValueError: An extra field is present for only part of the batch.
 
         """
         assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
@@ -950,10 +954,17 @@ class DataModule(
         for name, transform in self.__field_transforms__.items():
             can_be_optional = name in self.__class__.__get_extra_fields__()
             values = [getattr(instance, name) for instance in instances]
-            if can_be_optional and all(value is None for value in values):
-                fields[name] = None
-            else:
-                fields[name] = transform.batch(values)
+            if can_be_optional:
+                missing = sum(value is None for value in values)
+                if missing == len(values):
+                    fields[name] = None
+                    continue
+                if missing:
+                    raise ValueError(
+                        f"Extra field {name!r} is missing for {missing} of {len(values)} instances. "
+                        "Provide it for every instance or omit it for the entire batch."
+                    )
+            fields[name] = transform.batch(values)
         for name in self.__class__.__get_param_fields__().keys():
             if name not in fields:
                 fields[name] = _UNAVAILABLE

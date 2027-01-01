@@ -334,6 +334,7 @@ class TestTrainingWithTextClassifier:
             collator=datamodule.batch,
         )
 
+        assert datamodule.label is not None
         model = self.SimpleTextClassifier(
             num_classes=datamodule.label.num_labels,
             vocab_size=datamodule.text.surfaces.vocab_size,
@@ -379,6 +380,7 @@ class TestTrainingWithTextClassifier:
             collator=datamodule.batch,
         )
 
+        assert datamodule.label is not None
         model = self.SimpleTextClassifier(
             num_classes=datamodule.label.num_labels,
             vocab_size=datamodule.text.surfaces.vocab_size,
@@ -439,6 +441,7 @@ class TestTrainingWithTextClassifier:
             collator=datamodule.batch,
         )
 
+        assert datamodule.label is not None
         model = self.SimpleTextClassifier(
             num_classes=datamodule.label.num_labels,
             vocab_size=datamodule.text.surfaces.vocab_size,
@@ -497,6 +500,7 @@ class TestTrainingWithTextClassifier:
             collator=datamodule.batch,
         )
 
+        assert datamodule.label is not None
         model = self.SimpleTextClassifier(
             num_classes=datamodule.label.num_labels,
             vocab_size=datamodule.text.surfaces.vocab_size,
@@ -685,6 +689,7 @@ class TestGradientClipping:
             collator=datamodule.batch,
         )
 
+        assert datamodule.label is not None
         model = TestTrainingWithTextClassifier.SimpleTextClassifier(
             num_classes=datamodule.label.num_labels,
             vocab_size=datamodule.text.surfaces.vocab_size,
@@ -729,6 +734,7 @@ class TestGradientClipping:
             collator=datamodule.batch,
         )
 
+        assert datamodule.label is not None
         model = TestTrainingWithTextClassifier.SimpleTextClassifier(
             num_classes=datamodule.label.num_labels,
             vocab_size=datamodule.text.surfaces.vocab_size,
