@@ -1,4 +1,5 @@
 import dataclasses
+import pickle
 import string
 from collections.abc import Sequence
 from typing import Annotated, Any, Generic, Optional, Union, assert_type
@@ -27,6 +28,7 @@ from formed.integrations.ml.types import (  # noqa: F401
     AsBatch,
     AsInstance,
     Batch,
+    DataModuleMode,
     DataModuleModeT,
     SupportsReconstruct,
 )
@@ -82,6 +84,37 @@ def test_params_are_available_only_on_the_converter() -> None:
     assert instance.name is batch.name is None
     assert dm.scale == 3 and dm.name == "train"
     assert Sample(value=ScalarTransform()).scale == 2
+
+
+def test_legacy_param_state_restores_only_converter_configuration() -> None:
+    from formed.integrations.ml.transforms.base import _Unavailable
+
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]"]):
+        scale: Param[int] = Param.default(2)
+        name: Param[str]
+        value: ScalarTransform
+
+    original = Sample(value=ScalarTransform(), scale=3, name="train")
+    dm = Sample.__new__(Sample)
+    dm.__setstate__({"__mode__": None, "value": original.value, "scale": 3, "name": "train"})
+    assert_type(dm.scale, int)
+    assert dm.scale == 3 and dm.name == "train"
+
+    # Older instances used the placeholder for defaults and retained required
+    # parameters, whereas batches stored the placeholder for both.
+    missing = pickle.loads(pickle.dumps(_Unavailable()))
+    instance = dm.instance({"value": 1})
+    instance.__setstate__({"__mode__": DataModuleMode.AS_INSTANCE, "scale": missing, "name": "train"})
+    assert_type(instance.scale, None)
+    assert_type(instance.name, None)
+    assert instance.scale is instance.name is None
+    batch = dm.batch([instance])
+    batch.__setstate__({"__mode__": DataModuleMode.AS_BATCH, "_batch_size": 1, "scale": missing, "name": missing})
+    assert_type(batch.scale, None)
+    assert_type(batch.name, None)
+    assert batch.scale is batch.name is None
+    assert len(batch) == 1
+    numpy.testing.assert_array_equal(batch.value, [1])
 
 
 def test_param_transform_is_never_bound_or_trained() -> None:

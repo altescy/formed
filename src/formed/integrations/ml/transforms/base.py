@@ -671,6 +671,10 @@ _BatchT = TypeVar("_BatchT", bound="DataModule[AsBatch]", default=Any)
 _DataModuleModeT_co = TypeVar("_DataModuleModeT_co", bound=DataModuleMode, covariant=True)
 
 
+class _Unavailable:
+    """Unpickling target for the placeholder stored in older Param fields."""
+
+
 class DataModule(
     BaseTransform[_T, _T, _InstanceT, _BatchT],
     Generic[_DataModuleModeT_co, _T, _InstanceT, _BatchT],
@@ -928,3 +932,7 @@ class DataModule(
         for field in dataclasses.fields(self):
             if field.name in state:
                 setattr(self, field.name, state[field.name])
+        # Old instances may contain either a placeholder or the converter value.
+        if self.__mode__ in (DataModuleMode.AS_INSTANCE, DataModuleMode.AS_BATCH):
+            for name in self.__get_param_fields__():
+                setattr(self, name, None)
