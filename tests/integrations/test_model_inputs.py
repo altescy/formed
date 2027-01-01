@@ -148,6 +148,8 @@ def test_device_transfer_does_not_mutate_shared_batch() -> None:
 
 
 if TYPE_CHECKING:
+    from typing import TypeVar
+
     from formed.integrations.flax.types import IEvaluator
     from formed.integrations.ml.types import AsBatch, AsInstance, AsModelInput, DataModuleModeT
 
@@ -167,6 +169,36 @@ if TYPE_CHECKING:
         Fields(value=dm.value, tag=dm.tag)
         Fields(value=dm.tag, tag=dm.tag)  # pyright: ignore[reportArgumentType]
         Fields(value=dm.value, tag=dm.value)  # pyright: ignore[reportArgumentType]
+
+    T = TypeVar("T")
+
+    class Collect(ml.BaseTransform[dict, T, T, Sequence[T]]):
+        def instance(self, obj: T, /) -> T:
+            return obj
+
+        def batch(self, batch: Sequence[T], /) -> Sequence[T]:
+            return tuple(batch)
+
+    class Custom(ml.DataModule[DataModuleModeT, dict, "Custom[AsInstance]", "Custom[AsBatch]", "Custom[AsModelInput]"]):
+        words: Collect[str]
+        optional: ml.Extra[Collect[int]] = ml.Extra.default()
+        param: ml.Param[Collect[str]]
+        general: ml.Param[ml.BaseTransform[dict, str, str, Sequence[str]]]
+
+    def check_custom_transform(dm: Custom, batch: Custom[AsBatch]) -> None:
+        assert_type(dm.words, Collect[str])
+        assert_type(dm.optional, Collect[int] | None)
+        assert_type(batch.words, Sequence[str])
+        assert_type(batch.optional, Sequence[int] | None)
+        assert_type(batch.param, Sequence[str])
+        assert_type(batch.general, Sequence[str])
+        inputs = dm.model_inputs(batch)
+        assert_type(inputs.words, Sequence[str])
+        assert_type(inputs.optional, Sequence[int] | None)
+        assert_type(inputs.param, Sequence[str])
+        assert_type(inputs.general, Sequence[str] | ml.DataModule[AsModelInput] | None)
+        inputs.optional[0]  # pyright: ignore[reportOptionalSubscript]
+        dm.words = ml.MetadataTransform()  # pyright: ignore[reportAttributeAccessIssue]
 
     class Container(
         ml.DataModule[DataModuleModeT, dict, "Container[AsInstance]", "Container[AsBatch]", "Container[AsModelInput]"]

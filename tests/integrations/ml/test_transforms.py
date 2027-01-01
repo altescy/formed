@@ -127,7 +127,8 @@ def test_model_inputs_respect_concrete_transform_with_an_abstract_annotation() -
     assert_type(batch.text, Sequence[str])
     inputs = words.model_inputs(batch)
     assert_type(inputs.text, Sequence[str] | DataModule[AsModelInput] | None)
-    assert_type(inputs.words, Sequence[str] | DataModule[AsModelInput] | None)
+    assert_type(inputs.words, Sequence[str])
+    assert_type(inputs.words[0], str)
     assert inputs.words is batch.words
     assert inputs.text is batch.text
     assert inputs.text == ("a", "b")

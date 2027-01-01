@@ -102,13 +102,15 @@ apply `instance()` and `batch()` to the entire tokenizer. In model input mode,
 the nested field becomes a `Tokenizer[AsModelInput]` and its own fields
 switch modes recursively.
 
-A field declared as `BaseTransform[S, T, I, B]` can hold any transform.
-Its instance type is `I` and its batch type is `B`. In model input mode,
-the possible values have type `B | None | DataModule[AsModelInput]`.
-Pyright also uses this conservative type for custom classes that inherit
-directly from `BaseTransform`. Narrow the value before using it if needed.
-Concrete built-in annotations such as `ScalarTransform`, `MetadataTransform`
-and `Tokenizer` give more precise model input types.
+For a custom class `Words` that directly inherits from
+`BaseTransform[dict, str, str, Sequence[str]]`, a field declared as
+`words: Words` has type `Sequence[str]` in both batch and model input modes.
+An optional field declared as `Extra[Words]` keeps `Sequence[str] | None`.
+
+A field declared as `BaseTransform[S, T, I, B]` can also hold metadata or a
+nested data module. Its instance type is `I` and its batch type is `B`.
+In model input mode, Pyright infers `B | None | DataModule[AsModelInput]`.
+Narrow the value before using it if needed.
 
 **Key features:**
 

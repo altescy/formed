@@ -46,7 +46,7 @@ from logging import getLogger
 from os import PathLike
 from pathlib import Path
 from types import UnionType
-from typing import Any, ClassVar, Final, Generic, Literal, Optional, Self, Union, cast, overload
+from typing import Any, ClassVar, Final, Generic, Literal, Optional, Protocol, Self, Union, cast, overload
 
 import cloudpickle
 from colt import Registrable
@@ -232,6 +232,18 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
     return cls
 
 
+class _AcceptsBaseTransform(Protocol[_T_co]):
+    """Identify descriptors declared with the general BaseTransform interface.
+
+    In converter mode, __set__ uses Self (or the wrapped transform type for
+    Extra and Param). A concrete transform therefore rejects an arbitrary
+    BaseTransform. Reading in batch mode captures the declared batch type.
+    """
+
+    def __set__(self, instance: "DataModule[AsConverter]", value: "BaseTransform") -> None: ...
+    def __get__(self, instance: "DataModule[AsBatch]", owner: type["DataModule[AsBatch]"]) -> _T_co: ...
+
+
 class Extra(Generic[_BaseTransformT_co]):
     """Descriptor marker for optional transformation fields in DataModule.
 
@@ -320,10 +332,17 @@ class Extra(Generic[_BaseTransformT_co]):
 
     @overload
     def __get__(
-        self: "Extra[BaseTransform[Any, Any, Any, BatchT]]",
+        self: "_AcceptsBaseTransform[BatchT | None]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> "BatchT | None | DataModule[AsModelInput]": ...
+
+    @overload
+    def __get__(
+        self: "Extra[BaseTransform[Any, Any, Any, BatchT]]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> BatchT | None: ...
 
     @overload
     def __get__(
@@ -445,10 +464,17 @@ class Param(Generic[_T_co]):
 
     @overload
     def __get__(
-        self: "Param[BaseTransform[Any, Any, Any, BatchT]]",
+        self: "_AcceptsBaseTransform[BatchT]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> "BatchT | None | DataModule[AsModelInput]": ...
+
+    @overload
+    def __get__(
+        self: "Param[BaseTransform[Any, Any, Any, BatchT]]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> BatchT: ...
 
     @overload
     def __get__(
@@ -620,8 +646,8 @@ class BaseTransform(
         self._field_name = name
         self._extra = name in owner.__get_extra_fields__()
 
-    # A BaseTransform annotation alone permits a plain batch value, metadata
-    # or a nested data module. Preserve the exact type when it is known.
+    # Check specialized model input types first, then broad BaseTransform
+    # annotations. Other concrete transforms keep their batch type.
     @overload
     def __get__(
         self: "_Transform[Any, Any, Any, Any, _FieldInputT]",
@@ -631,10 +657,17 @@ class BaseTransform(
 
     @overload
     def __get__(
-        self,
+        self: "_AcceptsBaseTransform[BatchT_co]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> "BatchT_co | None | DataModule[AsModelInput]": ...
+
+    @overload
+    def __get__(
+        self,
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> BatchT_co: ...
 
     @overload
     def __get__(
