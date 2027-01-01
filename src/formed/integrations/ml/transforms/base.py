@@ -5,7 +5,8 @@ data transformations in machine learning pipelines. It supports both single-inst
 and batched processing with strong type guarantees.
 
 Key Components:
-    - BaseTransform: Abstract base class for all transformations
+    - BaseTransform: Fields whose batched values are passed to the model
+    - BaseMetadataTransform: Fields retained only in instances and full batches
     - DataModule: Composable data transformation container
     - Extra: Descriptor for optional fields (e.g., labels in test data)
     - Param: Descriptor for non-transformed parameters
@@ -69,19 +70,14 @@ from ..types import (
 logger = getLogger(__name__)
 
 
-# At runtime Python 3.13 treats a TypeVar default referring to BatchT_co
-# as an extra free parameter of subclasses such as LabelIndexer.
-if typing.TYPE_CHECKING:
-    _ModelInputT_co = TypeVar("_ModelInputT_co", covariant=True, default=BatchT_co)
-else:
-    _ModelInputT_co = TypeVar("_ModelInputT_co", covariant=True, default=Any)
+_ModelInputT_co = TypeVar("_ModelInputT_co", covariant=True, default=Any)
 _FieldInputT = TypeVar("_FieldInputT")
 _S = TypeVar("_S", default=Any)
 _T = TypeVar("_T", default=Any)
 _T_co = TypeVar("_T_co", covariant=True)
 _TypeT = TypeVar("_TypeT", bound=type)
-_BaseTransformT = TypeVar("_BaseTransformT", bound="BaseTransform")
-_BaseTransformT_co = TypeVar("_BaseTransformT_co", bound="BaseTransform", covariant=True)
+_BaseTransformT = TypeVar("_BaseTransformT", bound="_Transform")
+_BaseTransformT_co = TypeVar("_BaseTransformT_co", bound="_Transform", covariant=True)
 
 
 _DATACLASS_REGISTRY: Final = set[type]()
@@ -269,7 +265,7 @@ class Extra(Generic[_BaseTransformT_co]):
     """
 
     @classmethod
-    def __class_getitem__(cls, item: type["BaseTransform"]) -> Any:
+    def __class_getitem__(cls, item: type["_Transform"]) -> Any:
         return Union[Optional[item], cls]
 
     @classmethod
@@ -315,21 +311,21 @@ class Extra(Generic[_BaseTransformT_co]):
 
     @overload
     def __get__(
-        self: "Extra[BaseTransform[Any, Any, Any, Any, _FieldInputT]]",
+        self: "Extra[_Transform[Any, Any, Any, Any, _FieldInputT]]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> _FieldInputT | None: ...
 
     @overload
     def __get__(
-        self: "Extra[BaseTransform[Any, Any, Any, BatchT, Any]]",
+        self: "Extra[_Transform[Any, Any, Any, BatchT, Any]]",
         instance: "DataModule[AsBatch]",
         owner: type["DataModule[AsBatch]"],
     ) -> BatchT | None: ...
 
     @overload
     def __get__(
-        self: "Extra[BaseTransform[Any, Any, InstanceT, Any]]",
+        self: "Extra[_Transform[Any, Any, InstanceT, Any]]",
         instance: "DataModule[AsInstance]",
         owner: type["DataModule[AsInstance]"],
     ) -> InstanceT | None: ...
@@ -433,21 +429,21 @@ class Param(Generic[_T_co]):
 
     @overload
     def __get__(
-        self: "Param[BaseTransform[Any, Any, Any, Any, _FieldInputT]]",
+        self: "Param[_Transform[Any, Any, Any, Any, _FieldInputT]]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> _FieldInputT: ...
 
     @overload
     def __get__(
-        self: "Param[BaseTransform[Any, Any, Any, BatchT, Any]]",
+        self: "Param[_Transform[Any, Any, Any, BatchT, Any]]",
         instance: "DataModule[AsBatch]",
         owner: type["DataModule[AsBatch]"],
     ) -> BatchT: ...
 
     @overload
     def __get__(
-        self: "Param[BaseTransform[Any, Any, InstanceT, Any]]",
+        self: "Param[_Transform[Any, Any, InstanceT, Any]]",
         instance: "DataModule[AsInstance]",
         owner: type["DataModule[AsInstance]"],
     ) -> InstanceT: ...
@@ -476,60 +472,13 @@ class BaseTransformMeta(abc.ABCMeta):
         return cls
 
 
-class BaseTransform(
+class _Transform(
     Registrable,
     Generic[_S, _T, InstanceT_co, BatchT_co, _ModelInputT_co],
     abc.ABC,
     metaclass=BaseTransformMeta,
 ):
-    """Abstract base class for data transformations.
-
-    BaseTransform provides a two-stage transformation pipeline:
-    1. Instance transformation: Convert raw data to per-instance representation
-    2. Batch transformation: Collate multiple instances into batched tensors
-
-    The class uses descriptors for flexible field access and supports training/inference
-    modes for stateful transformations (e.g., vocabulary building).
-
-    Type Parameters:
-        _S: Source data type before accessor is applied
-        _T: Target data type after accessor is applied
-        InstanceT_co: Instance representation type (covariant)
-        BatchT_co: Batch representation type (covariant)
-        _ModelInputT_co: Model input type, defaulting to the batch type
-
-    Attributes:
-        accessor: Optional accessor to extract the relevant field from input data.
-                  Can be a string (attribute/key name) or a callable.
-
-    Class Attributes:
-        __is_static__: If True, indicates the batched value is static for JAX.
-        __is_metadata__: If True, model_inputs replaces the value with None.
-            Declare None as the fifth BaseTransform type argument in this case.
-        __process_parent__: If True, the accessor receives the entire parent object.
-
-    Abstract Methods:
-        instance: Transform a single data point to its instance representation.
-        batch: Collate a sequence of instances into a batched representation.
-
-    Examples:
-        >>> class LowercaseTransform(BaseTransform[dict, str, str, list[str]]):
-        ...     def instance(self, text: str) -> str:
-        ...         return text.lower()
-        ...
-        ...     def batch(self, instances: Sequence[str]) -> list[str]:
-        ...         return list(instances)
-        >>>
-        >>> transform = LowercaseTransform(accessor="text")
-        >>> instance = transform({"text": "HELLO"})  # Returns "hello"
-        >>> batch = transform.batch(["hello", "world"])  # Returns ["hello", "world"]
-
-    Note:
-        - Subclasses are automatically converted to dataclasses via metaclass.
-        - Use the `train()` context manager for stateful transformations.
-        - Supports saving/loading with cloudpickle for persistence.
-
-    """
+    """Shared transform machinery with a mode-specific field type for model inputs."""
 
     accessor: str | Callable[[_S], _T] | None = None
 
@@ -545,7 +494,6 @@ class BaseTransform(
     )
 
     __is_static__: ClassVar[bool] = False
-    __is_metadata__: ClassVar[bool] = False
     __process_parent__: ClassVar[bool] = False
 
     @abc.abstractmethod
@@ -614,21 +562,21 @@ class BaseTransform(
 
     @overload
     def __get__(
-        self: "BaseTransform[Any, Any, Any, Any, _ModelInputT_co]",
+        self: "_Transform[Any, Any, Any, Any, _ModelInputT_co]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> _ModelInputT_co: ...
 
     @overload
     def __get__(
-        self: "BaseTransform[Any, Any, Any, BatchT_co, Any]",
+        self: "_Transform[Any, Any, Any, BatchT_co, Any]",
         instance: "DataModule[AsBatch]",
         owner: type["DataModule[AsBatch]"],
     ) -> BatchT_co: ...
 
     @overload
     def __get__(
-        self: "BaseTransform[BatchT_co]",
+        self: "_Transform[BatchT_co]",
         instance: Extra,
         owner: type[Extra],
     ) -> BatchT_co | None: ...
@@ -767,6 +715,63 @@ class BaseTransform(
         pass
 
 
+class BaseTransform(_Transform[_S, _T, InstanceT_co, BatchT_co, BatchT_co]):
+    """Base class for fields that keep their batch value in model inputs.
+
+    BaseTransform provides a two-stage transformation pipeline:
+    1. Instance transformation: Convert raw data to per-instance representation
+    2. Batch transformation: Collate multiple instances into batched tensors
+
+    The class uses descriptors for flexible field access and supports training/inference
+    modes for stateful transformations (e.g., vocabulary building).
+
+    Type Parameters:
+        _S: Source data type before accessor is applied
+        _T: Target data type after accessor is applied
+        InstanceT_co: Instance representation type (covariant)
+        BatchT_co: Batch representation type (covariant)
+
+    Attributes:
+        accessor: Optional accessor to extract the relevant field from input data.
+                  Can be a string (attribute/key name) or a callable.
+
+    Class Attributes:
+        __is_static__: If True, indicates the batched value is static for JAX.
+        __process_parent__: If True, the accessor receives the entire parent object.
+
+    Abstract Methods:
+        instance: Transform a single data point to its instance representation.
+        batch: Collate a sequence of instances into a batched representation.
+
+    Examples:
+        >>> class LowercaseTransform(BaseTransform[dict, str, str, list[str]]):
+        ...     def instance(self, text: str) -> str:
+        ...         return text.lower()
+        ...
+        ...     def batch(self, instances: Sequence[str]) -> list[str]:
+        ...         return list(instances)
+        >>>
+        >>> transform = LowercaseTransform(accessor="text")
+        >>> instance = transform({"text": "HELLO"})  # Returns "hello"
+        >>> batch = transform.batch(["hello", "world"])  # Returns ["hello", "world"]
+
+    Note:
+        - Subclasses are automatically converted to dataclasses via metaclass.
+        - Use the `train()` context manager for stateful transformations.
+        - Supports saving/loading with cloudpickle for persistence.
+
+    """
+
+
+class BaseMetadataTransform(_Transform[_S, _T, InstanceT_co, BatchT_co, None]):
+    """Base class for fields that are always None in model inputs.
+
+    Implement `instance` and `batch` just as for `BaseTransform`. The four
+    type arguments describe the source, extracted value, instance and batch.
+    Evaluators receive the full batch, including these fields.
+    """
+
+
 #
 # DataModule
 #
@@ -786,12 +791,12 @@ _UNAVAILABLE = _Unavailable()
 
 
 class DataModule(
-    BaseTransform[_T, _T, _InstanceT, _BatchT, _ModelInputT],
+    _Transform[_T, _T, _InstanceT, _BatchT, _ModelInputT],
     Generic[_DataModuleModeT_co, _T, _InstanceT, _BatchT, _ModelInputT],
 ):
     """Composable container for multiple data transformations with mode-based behavior.
 
-    DataModule orchestrates multiple BaseTransform fields and switches between four modes:
+    DataModule orchestrates field transforms and switches between four modes:
     - AsConverter: Configuration mode, holds transform logic
     - AsInstance: Single data point after per-instance transformation
     - AsBatch: Multiple instances collated into batched tensors
@@ -808,7 +813,8 @@ class DataModule(
         _ModelInputT: Model input mode type (self when mode=AsModelInput)
 
     Field Types:
-        - Regular fields: BaseTransform subclasses that transform data
+        - Regular fields: BaseTransform subclasses and nested data modules
+        - Metadata fields: BaseMetadataTransform subclasses omitted from model inputs
         - Extra fields: Optional transforms (e.g., labels for test data)
         - Param fields: Non-transformed parameters that pass through unchanged
 
@@ -886,28 +892,28 @@ class DataModule(
         static_fields: list[str] = []
         for field in dataclasses.fields(self):
             value = getattr(self, field.name)
-            if isinstance(value, BaseTransform):
+            if isinstance(value, _Transform):
                 value.__set_name__(self.__class__, field.name)
             if field.init and (field.metadata.get(JAX_STATIC_FIELD) or getattr(type(value), "__is_static__", False)):
                 static_fields.append(field.name)
         self._static_fields = tuple(static_fields)
 
     @property
-    def __field_transforms__(self) -> Mapping[str, BaseTransform]:
+    def __field_transforms__(self) -> Mapping[str, _Transform]:
         assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
             "Field transforms are only available in converter mode"
         )
         return {
             field.name: getattr(self, field.name)
             for field in dataclasses.fields(self)
-            if isinstance(getattr(self, field.name), BaseTransform)
+            if isinstance(getattr(self, field.name), _Transform)
         }
 
     @contextmanager
     def train(self) -> Iterator[None]:
         """Context manager to enable training mode for all field transforms.
 
-        This propagates training mode to all BaseTransform fields, allowing them
+        This propagates training mode to all field transforms, allowing them
         to build state (e.g., vocabularies) from training data.
 
         Yields:
@@ -1071,7 +1077,7 @@ class DataModule(
         updates: dict[str, Any] = {}
         for name, transform in transforms.items():
             value = getattr(batch, name)
-            if transform.__is_metadata__:
+            if isinstance(transform, BaseMetadataTransform):
                 updates[name] = None
             elif isinstance(transform, DataModule) and value is not None:
                 updates[name] = transform.model_inputs(value)

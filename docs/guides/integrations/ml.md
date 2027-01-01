@@ -4,7 +4,7 @@
 
 The `formed.integrations.ml` module provides framework-agnostic machine learning utilities organized into three main components:
 
-- **Data Transformation**: Type-safe, composable transformations with automatic batching using `BaseTransform` and `DataModule`
+- **Data Transformation**: Type-safe, composable transformations with automatic batching using field transforms and `DataModule`
 - **Metrics**: Various metrics for classification, regression, and ranking tasks with a consistent interface
 - **DataLoader**: Utilities for efficient data loading and batching in training pipelines
 
@@ -14,7 +14,8 @@ The `formed.integrations.ml` module provides framework-agnostic machine learning
 
 The data transformation system provides a structured way to convert raw data into model-ready batches:
 
-- **BaseTransform**: Base class for field-level transformations (e.g., tokenization, label indexing)
+- **BaseTransform** keeps batched values such as label indices in model inputs.
+- **BaseMetadataTransform** keeps values such as example IDs in the full batch and sets them to `None` in model inputs.
 - **DataModule**: Container for composing multiple transforms with nested structure preservation
 - **Transformation pipeline**: Raw data → `instance()` → batchable instances → `batch()` → batches
 
@@ -27,7 +28,7 @@ from formed.common.iterutils import batched
 from formed.integrations import ml
 
 # Define field-level transformations using DataModule
-# Fields with BaseTransform types are automatically batched
+# Field transforms and nested data modules are automatically batched
 class TextClassificationDataModule(ml.DataModule):
     id: ml.MetadataTransform
     text: ml.Tokenizer
@@ -72,9 +73,11 @@ for batch in map(datamodule.batch, batched(train_instances, batch_size=2)):
     # )
 ```
 
-### BaseTransform
+### Field transforms
 
-`BaseTransform` is the base class for all transformations, providing two key methods:
+Both `BaseTransform` and `BaseMetadataTransform` take four type arguments
+in order, describing the source object, the value extracted by the accessor,
+the instance value and the batch value. Implement two methods on either class.
 
 - **`instance(...)`**: Converts raw input data into a batchable instance
 - **`batch(...)`**: Converts a sequence of instances into a batch
@@ -92,7 +95,7 @@ This allows transforms to work with complex nested data structures without modif
 
 `DataModule` is a transformation module for handling nested data structures:
 
-- Inherit from `DataModule` and assign `BaseTransform` or nested `DataModule` instances to fields
+- Inherit from `DataModule` and assign field transforms or nested data modules to its fields
 - Each field defines how that data element should be transformed
 - The structure is preserved through the transformation pipeline (raw → instance → batch)
 
@@ -181,11 +184,34 @@ Arrays are shared with the original batch. A `MetadataTransform` field has
 both type and value `None` in model input mode. Other transforms keep their
 batched values, including static values used by the model.
 
-For a custom metadata transform, inherit from `MetadataTransform` to
-get both the runtime behavior and the field type. If you implement one
-directly, set `__is_metadata__ = True` and declare `None` as the fifth
-`BaseTransform` type argument. The default for that argument is the batch
-type. The separate `__is_static__` flag controls how JAX handles the field.
+Use `ml.MetadataTransform` for pass-through values. Inherit from
+`ml.BaseMetadataTransform` when you need custom extraction or collation.
+
+```python
+from collections.abc import Sequence
+
+class ExampleId(ml.BaseMetadataTransform[dict, int, str, tuple[str, ...]]):
+    def instance(self, obj: int, /) -> str:
+        return f"example-{obj}"
+
+    def batch(self, batch: Sequence[str], /) -> tuple[str, ...]:
+        return tuple(batch)
+```
+
+A field declared as `id: ExampleId` has type `str` on an instance,
+`tuple[str, ...]` on a batch and `None` on model inputs. The same rules
+apply to subclasses. The independent `__is_static__` flag controls how JAX
+handles a field when you pass a full batch to JIT.
+
+When using named transforms in workflow configuration, the field annotation
+determines which registry resolves the name. Register custom transforms on
+the base class that matches the field.
+
+| Field annotation | Example registered name |
+| --- | --- |
+| `ml.BaseTransform` | `scalar` |
+| `ml.BaseMetadataTransform` | `metadata` |
+| `ml.DataModule` | `tokenizer` |
 
 Torch and Flax pass the full batch to the model by default. To use the
 metadata-free view, annotate the model input as

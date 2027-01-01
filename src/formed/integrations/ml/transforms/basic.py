@@ -37,7 +37,7 @@ import numpy
 from typing_extensions import TypeVar
 
 from ..types import LabelT, VariableTensorBatch
-from .base import BaseTransform
+from .base import BaseMetadataTransform, BaseTransform
 
 logger = getLogger(__name__)
 
@@ -46,10 +46,10 @@ _S = TypeVar("_S", default=Any)
 _T = TypeVar("_T", default=Any)
 
 
-@BaseTransform.register("metadata")
+@BaseMetadataTransform.register("metadata")
 class MetadataTransform(
     Generic[_S, _T],
-    BaseTransform[_S, _T, _T, Sequence[_T], None],
+    BaseMetadataTransform[_S, _T, _T, Sequence[_T]],
 ):
     """Pass-through transform for metadata fields.
 
@@ -75,7 +75,6 @@ class MetadataTransform(
     """
 
     __is_static__ = True
-    __is_metadata__ = True
 
     def instance(self, value: _T, /) -> _T:
         return value

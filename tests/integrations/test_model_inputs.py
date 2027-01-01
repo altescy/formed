@@ -151,6 +151,24 @@ if TYPE_CHECKING:
     from formed.integrations.flax.types import IEvaluator
     from formed.integrations.ml.types import AsBatch, AsInstance, AsModelInput, DataModuleModeT
 
+    # Only the base class determines whether a field is present in model inputs.
+    ml.BaseTransform[dict, str, str, list[str], None]  # pyright: ignore[reportInvalidTypeArguments]
+    ml.BaseMetadataTransform[dict, str, str, list[str], list[str]]  # pyright: ignore[reportInvalidTypeArguments]
+
+    class Fields(ml.DataModule[DataModuleModeT, dict, "Fields[AsInstance]", "Fields[AsBatch]", "Fields[AsModelInput]"]):
+        value: ml.BaseTransform[dict, str, str, list[str]]
+        tag: ml.BaseMetadataTransform[dict, str, str, list[str]]
+
+    def check_field_kinds(dm: Fields, batch: Fields[AsBatch]) -> None:
+        assert_type(batch.value, list[str])
+        assert_type(batch.tag, list[str])
+        inputs = dm.model_inputs(batch)
+        assert_type(inputs.value, list[str])
+        assert_type(inputs.tag, None)
+        Fields(value=dm.value, tag=dm.tag)
+        Fields(value=dm.tag, tag=dm.tag)  # pyright: ignore[reportArgumentType]
+        Fields(value=dm.value, tag=dm.value)  # pyright: ignore[reportArgumentType]
+
     class Samples(
         ml.DataModule[DataModuleModeT, dict, "Samples[AsInstance]", "Samples[AsBatch]", "Samples[AsModelInput]"]
     ):

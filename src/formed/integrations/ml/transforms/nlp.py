@@ -412,7 +412,7 @@ class TokenCharactersIndexer(TokenSequenceIndexer[_S], Generic[_S]):
         return sequences
 
 
-@BaseTransform.register("tokenizer")
+@DataModule.register("tokenizer")
 class Tokenizer(
     DataModule[
         DataModuleModeT,

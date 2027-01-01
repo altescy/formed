@@ -1,7 +1,7 @@
 import dataclasses
 import string
 from collections.abc import Sequence
-from typing import Any, Generic, Optional, Union
+from typing import Any, Generic, Optional, Union, assert_type
 
 import numpy
 import pytest
@@ -9,6 +9,7 @@ from typing_extensions import TypeVar
 
 from formed.common.iterutils import batched
 from formed.integrations.ml import (
+    BaseMetadataTransform,
     BaseTransform,
     CharacterTextAnalyzer,
     DataModule,
@@ -25,7 +26,9 @@ from formed.integrations.ml import (
 from formed.integrations.ml.types import (  # noqa: F401
     AnalyzedText,
     AsBatch,
+    AsConverter,
     AsInstance,
+    AsModelInput,
     Batch,
     DataModuleMode,
     DataModuleModeT,
@@ -36,12 +39,61 @@ InputT = TypeVar("InputT", default=Any)
 OutputT = TypeVar("OutputT")
 TextBatchT = TypeVar("TextBatchT", bound=Batch, default=Any)
 DataModuleT = TypeVar("DataModuleT", bound="DataModule", default=Any)
+TextInput = Union[str, Sequence[str], AnalyzedText]
 TextTransformT = TypeVar(
     "TextTransformT",
-    bound=BaseTransform[Union[str, Sequence[str], AnalyzedText]],
+    bound=BaseTransform[TextInput] | DataModule[AsConverter, TextInput],
     default=Any,
     covariant=True,
 )
+
+
+def test_transform_registries() -> None:
+    from formed.workflow.colt import COLT_BUILDER
+
+    class Fields(DataModule):
+        id: BaseMetadataTransform
+        value: BaseTransform
+        text: DataModule
+
+    dm = COLT_BUILDER(
+        {"id": {"type": "metadata"}, "value": {"type": "scalar"}, "text": {"type": "tokenizer"}},
+        Fields,
+    )
+    assert isinstance(dm.id, MetadataTransform)
+    assert isinstance(dm.value, ScalarTransform)
+    assert isinstance(dm.text, Tokenizer)
+
+
+def test_custom_metadata_transform() -> None:
+    class Tags(BaseMetadataTransform[dict, InputT, str, tuple[str, ...]]):
+        def instance(self, obj: InputT, /) -> str:
+            return f"tag-{obj}"
+
+        def batch(self, batch: Sequence[str], /) -> tuple[str, ...]:
+            return tuple(batch)
+
+    class Ids(Tags[int]):
+        pass
+
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
+        id: Ids
+        tag: Extra[Tags[str]] = Extra.default()
+
+    dm = Sample(id=Ids(), tag=Tags[str]())
+    instance = dm.instance({"id": 42, "tag": "a"})
+    assert_type(instance.id, str)
+    assert_type(instance.tag, str | None)
+    assert instance.id == "tag-42"
+    batch = dm.batch([instance])
+    assert_type(batch.id, tuple[str, ...])
+    assert_type(batch.tag, tuple[str, ...] | None)
+    inputs = dm.model_inputs(batch)
+    assert_type(inputs.id, None)
+    assert_type(inputs.tag, None)
+    assert inputs.id is inputs.tag is None
+    assert batch.id == ("tag-42",) and batch.tag == ("tag-a",)
+    assert dm.model_inputs(dm.batch([{"id": 0}])).tag is None
 
 
 def test_extra_requires_consistent_presence_within_a_batch() -> None:
@@ -185,7 +237,7 @@ def test_jax_keeps_explicit_static_values() -> None:
             return tuple(batch)
 
     class Sample(DataModule):
-        scale: BaseTransform[Any, int, int, Sequence[int], None]
+        scale: BaseMetadataTransform[Any, int, int, Sequence[int]]
         value: ScalarTransform
 
     dm = Sample(scale=Scale(), value=ScalarTransform())

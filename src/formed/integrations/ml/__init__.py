@@ -27,6 +27,7 @@ from .metrics import (
     TokenSequenceMetric,
 )
 from .transforms import (
+    BaseMetadataTransform,
     BaseTransform,
     DataModule,
     Extra,
@@ -85,6 +86,7 @@ __all__ = [
     "TokenSequenceLoss",
     "TokenSequenceMetric",
     # transforms
+    "BaseMetadataTransform",
     "BaseTransform",
     "BaseTextAnalyzer",
     "CharacterTextAnalyzer",
