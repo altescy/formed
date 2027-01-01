@@ -118,12 +118,20 @@ def _find_dataclass_field(annotation: Any) -> type | None:
     args = typing.get_args(annotation)
     if isinstance(origin, type) and dataclasses.is_dataclass(origin):
         return origin
+    if origin is typing.Annotated:
+        return _find_dataclass_field(args[0])
     if origin in (Union, UnionType) and args:
         for arg in args:
             result = _find_dataclass_field(arg)
             if result is not None:
                 return result
     return None
+
+
+def _is_static_field(field: dataclasses.Field, annotation: Any) -> bool:
+    return field.metadata.get(JAX_STATIC_FIELD, False) or getattr(
+        _find_dataclass_field(annotation), "__is_static__", False
+    )
 
 
 class _ConverterRef:
@@ -217,12 +225,7 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
             _register_datamodule(cls, fields)
             return cls
 
-        static_fields = [
-            field.name
-            for field in fields
-            if field.metadata.get(JAX_STATIC_FIELD, False)
-            or getattr(_find_dataclass_field(field.type), "__is_static__", False)
-        ]
+        static_fields = [field.name for field in fields if _is_static_field(field, field.type)]
         data_fields = [field.name for field in fields if field.name not in static_fields]
         try:
             jax.tree_util.register_dataclass(cls, data_fields=data_fields, meta_fields=static_fields)
@@ -1100,16 +1103,19 @@ class DataModule(
         for field in dataclasses.fields(self):
             if field.name in state:
                 setattr(self, field.name, state[field.name])
-        # Older converters used separate fields and stored None for the converter mode.
-        if "_state" not in state:
-            self._state = _DataModuleState[Any](
-                state.get("__mode__") or DataModuleMode.AS_CONVERTER,
-                state.get("_batch_size"),
-                state.get("_static_fields", ()),
+        if "_state" in state:
+            return
+
+        # Legacy batches contain values rather than the fitted transforms.
+        # Their static fields were determined by the class declaration.
+        mode = state.get("__mode__") or DataModuleMode.AS_CONVERTER
+        static_fields = state.get("_static_fields")
+        if static_fields is None and mode != DataModuleMode.AS_CONVERTER:
+            types = _field_types(type(self))
+            static_fields = tuple(
+                f.name for f in dataclasses.fields(self) if f.init and _is_static_field(f, types[f.name])
             )
-            if self.__mode__ == DataModuleMode.AS_CONVERTER and "_static_fields" not in state:
-                self._bind_transforms()
-        # Old instances may contain either a placeholder or the converter value.
-        if self.__mode__ in (DataModuleMode.AS_INSTANCE, DataModuleMode.AS_BATCH):
-            for name in self.__get_param_fields__():
-                setattr(self, name, None)
+        self._state = _DataModuleState[Any](mode, state.get("_batch_size"), static_fields or ())
+        # Reuse the base class binding and Param rules without running user initialization.
+        if mode != DataModuleMode.AS_CONVERTER or "_static_fields" not in state:
+            DataModule.__post_init__(self)
