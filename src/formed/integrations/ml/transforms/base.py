@@ -114,6 +114,19 @@ def _find_dataclass_field(annotation: Any) -> type | None:
     return None
 
 
+class _ConverterRef:
+    """Keep the fitted converter intact across JAX transformations, keyed by identity."""
+
+    def __init__(self, converter: "DataModule") -> None:
+        self.converter = converter
+
+    def __hash__(self) -> int:
+        return id(self.converter)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _ConverterRef) and self.converter is other.converter
+
+
 def register_dataclass(cls: _TypeT) -> _TypeT:
     """Register a dataclass with JAX pytree if JAX is available.
 
@@ -131,7 +144,7 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
     Note:
         - If JAX is not installed, this function does nothing.
         - Fields marked with __is_static__ or JAX_STATIC_FIELD become meta_fields.
-        - DataModule retains its mode and batch size as static auxiliary data.
+        - Fitted converters stay on the host. A rebuilt batch uses its current array shapes.
         - Registration is idempotent; registering twice has no effect.
         - If the class is a DataModule, recursively registers nested dataclasses.
 
@@ -163,17 +176,30 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
             # differ from its annotation, so the converter determines static fields.
             keys = {field.name: jax.tree_util.GetAttrKey(field.name) for field in fields}
 
-            def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], tuple[Any, ...]]:
+            def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], _ConverterRef | tuple[Any, ...]]:
+                if obj.__mode__ in (None, DataModuleMode.AS_CONVERTER):
+                    # Fitted transforms contain host-only state, including init=False fields.
+                    return [], _ConverterRef(obj)
                 static = obj._static_fields
                 children = [(key, getattr(obj, name)) for name, key in keys.items() if name not in static]
                 values = tuple((name, getattr(obj, name)) for name in keys if name in static)
                 return children, (obj.__mode__, obj._batch_size, values)
 
-            def unflatten(aux: tuple[Any, ...], children: Iterable[Any]) -> Any:
+            def unflatten(aux: _ConverterRef | tuple[Any, ...], children: Iterable[Any]) -> Any:
+                if isinstance(aux, _ConverterRef):
+                    return aux.converter
                 mode, size, values = aux
                 static = dict(values)
                 names = (name for name in keys if name not in static)
-                obj = cls(**dict(zip(names, children, strict=True)), **static)
+                data = dict(zip(names, children, strict=True))
+                if mode == DataModuleMode.AS_BATCH:
+                    # A slice or a mapped device can change the leading dimension.
+                    # Metadata-only batches have no array from which to infer it.
+                    shapes = [x.shape for x in jax.tree_util.tree_leaves(data) if hasattr(x, "shape")]
+                    if shapes:
+                        sizes = {shape[0] for shape in shapes if shape}
+                        size = sizes.pop() if len(sizes) == 1 else None
+                obj = cls(**data, **static)
                 obj.__mode__ = mode
                 obj._batch_size = size
                 obj._static_fields = tuple(static)
@@ -992,7 +1018,8 @@ class DataModule(
 
     def __len__(self: "DataModule[AsBatch]") -> int:
         assert self.__mode__ == DataModuleMode.AS_BATCH, "Length is only available in batch mode"
-        assert self._batch_size is not None, "Batch size is not set"
+        if self._batch_size is None:
+            raise ValueError("Cannot determine batch size from missing or inconsistent leading dimensions")
         return self._batch_size
 
     def __getstate__(self) -> Mapping[str, Any]:

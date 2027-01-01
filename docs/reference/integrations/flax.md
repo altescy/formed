@@ -43,6 +43,24 @@ round trip preserves the data module's mode, batch size and metadata.
 still cause recompilation. Reserve static inputs for values used during
 tracing. Changes to input shapes or dtypes can also trigger compilation.
 
+## Data modules and parallel training
+
+A fitted data module stored on a model remains a host object during JAX
+transformations. This preserves vocabulary counts and other fitted state.
+Finish fitting before tracing. JAX treats the converter as static by
+identity, so changes to it in place do not trigger recompilation.
+
+After slicing or sharding a batch, `len(batch)` uses the leading dimension
+of its current arrays. Inconsistent dimensions raise a `ValueError`.
+Static metadata stays on the original batch and is never sliced by JAX.
+Select model inputs before sharding to keep IDs with the evaluator.
+
+`DataParallelDistributor` expects equal-sized shards. The trainer gathers
+per-example outputs in the original order and averages per-device scalar
+outputs such as mean loss. Override `gather` for other output conventions,
+such as sums or per-class statistics. Replicated training state is restored
+separately from the first device.
+
 ## Training metrics
 
 `FlaxTrainer` uses the callable returned by `workflow.use_reporter()` to report

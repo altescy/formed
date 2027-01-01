@@ -60,6 +60,36 @@ def test_extra_requires_consistent_presence_within_a_batch() -> None:
             dm.batch([{}, {field: 1}])
 
 
+def test_jax_batch_size_tracks_transformed_arrays() -> None:
+    jax = pytest.importorskip("jax")
+
+    class Sample(DataModule):
+        value: ScalarTransform
+
+    class Dataset(DataModule):
+        sample: Sample
+        other: ScalarTransform
+
+    dm = Dataset(sample=Sample(value=ScalarTransform()), other=ScalarTransform())
+    batch = dm.batch([{"sample": {"value": i}, "other": i} for i in range(4)])
+    sliced = jax.tree_util.tree_map(lambda x: x[:1], batch)
+    assert len(sliced) == len(sliced.sample) == 1
+    assert len(jax.jit(lambda x: jax.tree_util.tree_map(lambda y: y[:0], x))(batch)) == 0
+    assert len(batch) == 4
+    inconsistent = jax.tree_util.tree_map_with_path(lambda path, x: x[:1] if path[0].name == "other" else x, batch)
+    with pytest.raises(ValueError, match="inconsistent leading dimensions"):
+        len(inconsistent)
+
+    with pytest.raises(ValueError, match="Cannot determine batch size"):
+        len(jax.tree_util.tree_map(lambda x: x[0], batch))
+
+    class MetadataOnly(DataModule):
+        id: MetadataTransform
+
+    ids = MetadataOnly(id=MetadataTransform()).batch([{"id": "x"}, {"id": "y"}])
+    assert len(jax.tree_util.tree_map(lambda x: x, ids)) == 2
+
+
 def test_jax_preserves_datamodule_modes_and_metadata() -> None:
     jax = pytest.importorskip("jax")
 
