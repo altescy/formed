@@ -17,6 +17,7 @@ from formed.integrations.ml import (
     MetadataTransform,
     Param,
     PunktTextAnalyzer,
+    ScalarTransform,
     TextIndexer,
     Tokenizer,
     TokenSequenceIndexer,
@@ -40,6 +41,51 @@ TextTransformT = TypeVar(
     default=Any,
     covariant=True,
 )
+
+
+def test_jax_separates_batch_metadata_from_static_fields() -> None:
+    jax = pytest.importorskip("jax")
+
+    class Timestamp(ScalarTransform):
+        __is_metadata__ = True
+
+    class Scale(MetadataTransform[Any, int]):
+        __is_metadata__ = False
+        __is_static__ = True
+
+        def batch(self, batch: Sequence[int], /) -> tuple[int, ...]:
+            return tuple(batch)
+
+    class Sample(DataModule):
+        id: MetadataTransform[Any, str]
+        value: ScalarTransform
+
+    class Dataset(DataModule):
+        sample: Sample
+        timestamp: Timestamp
+        scale: Scale
+
+    dm = Dataset(sample=Sample(id=MetadataTransform(), value=ScalarTransform()), timestamp=Timestamp(), scale=Scale())
+    first = dm.batch([{"sample": {"id": "a", "value": 1}, "timestamp": 10, "scale": 2}])
+    second = dm.batch([{"sample": {"id": "b", "value": 3}, "timestamp": 20, "scale": 2}])
+    third = dm.batch([{"sample": {"id": "b", "value": 3}, "timestamp": 20, "scale": 4}])
+
+    paths = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(first)]
+    assert paths == [".sample.value"]
+    traces = []
+
+    @jax.jit
+    def scaled(batch):
+        assert batch.sample.id is None and batch.timestamp is None
+        traces.append(batch.scale[0])
+        return batch.sample.value * batch.scale[0]
+
+    numpy.testing.assert_array_equal(scaled(first), [2])
+    numpy.testing.assert_array_equal(scaled(second), [6])
+    numpy.testing.assert_array_equal(scaled(third), [12])
+    assert traces == [2, 4]
+    assert first.sample.id == ["a"]
+    numpy.testing.assert_array_equal(first.timestamp, [10])
 
 
 def test_character_text_analyzer_round_trip() -> None:

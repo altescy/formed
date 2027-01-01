@@ -160,6 +160,16 @@ The ML integration provides special field descriptors for common patterns:
   - Use `Param` for metadata or configuration that doesn't need transformation
   - These fields bypass the transformation pipeline
 
+### Batch metadata
+
+Use `ml.MetadataTransform` for per-example values such as IDs and filenames.
+Evaluators can read them on the original batch. To give a custom transform
+the same behavior, declare `__is_metadata__ = True` on its class.
+
+JAX omits these fields from the batch's pytree and restores them as `None`
+when reconstructing the batch. Changing IDs therefore does not invalidate
+the compiled function. See [Flax and JIT compilation](../../reference/integrations/flax.md#keeping-metadata-out-of-jit-compilation).
+
 ## Metrics
 
 ### Overview

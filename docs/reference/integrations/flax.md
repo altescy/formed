@@ -20,6 +20,27 @@
 - [Utils](#formed.integrations.flax.utils)
 - [Workflow](#formed.integrations.flax.workflow)
 
+## Keeping metadata out of JIT compilation
+
+Use `MetadataTransform` for example IDs, filenames and other values needed
+by evaluators. The original batch retains these values. When JAX reconstructs
+the batch inside a compiled step, these fields are `None`. Changing IDs
+across batches does not trigger recompilation.
+
+```python
+from formed.integrations import ml
+
+class MyDataModule(ml.DataModule):
+    features: ml.TensorTransform
+    id: ml.MetadataTransform
+```
+
+For a custom transform, set `__is_metadata__ = True` on its class to get the
+same behavior. This applies to all JAX pytree operations, including
+`jax.tree.map`, and works for nested data modules and `Extra` fields.
+Use `__is_static__ = True` for hashable values used by the compiled function.
+Changes to static values or input shapes can trigger recompilation.
+
 ## Training metrics
 
 `FlaxTrainer` uses the callable returned by `workflow.use_reporter()` to report

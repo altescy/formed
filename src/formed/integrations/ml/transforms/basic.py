@@ -69,11 +69,13 @@ class MetadataTransform(
         >>> print(batch)  # ["example_001", "example_002", "example_003"]
 
     Note:
-        This transform is stateless and does not require training.
+        This transform is stateless and does not require training. Metadata
+        remains available to evaluators on the original batch. JAX pytree
+        transformations reconstruct this field as None.
 
     """
 
-    __is_static__ = True
+    __is_metadata__ = True
 
     def instance(self, value: _T, /) -> _T:
         return value

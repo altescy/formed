@@ -11,6 +11,7 @@ from typing_extensions import Self
 
 from formed.integrations.flax import (
     BaseFlaxModel,
+    DefaultFlaxTrainingEngine,
     EarlyStoppingCallback,
     EvaluationCallback,
     FlaxTrainer,
@@ -34,6 +35,7 @@ from formed.integrations.ml import (
     DataModule,
     Extra,
     LabelIndexer,
+    MetadataTransform,
     ScalarTransform,
     TensorTransform,
     Tokenizer,
@@ -130,6 +132,54 @@ class TestTrainingWithRegressor:
             if inputs.target is not None:
                 loss = jax.numpy.mean((preds - inputs.target) ** 2)
             return RegressorOutput(predictions=preds, loss=loss)
+
+    @staticmethod
+    def test_metadata_is_only_visible_to_evaluators(regression_dataset) -> None:
+        @dataclasses.dataclass
+        class Example(RegressionExample):
+            id: str
+
+        class WithMetadata(RegressionDataModule):
+            id: Extra[MetadataTransform] = Extra.default()
+
+        datamodule = WithMetadata(
+            features=TensorTransform(),
+            target=ScalarTransform(),
+            id=MetadataTransform(),
+        )
+        rows = [Example(example.features, example.target, str(i)) for i, example in enumerate(regression_dataset[:8])]
+        loader = DataLoader(sampler=BasicBatchSampler(batch_size=2), collator=datamodule.batch)
+        traces = []
+        seen_ids = []
+
+        class Engine(DefaultFlaxTrainingEngine):
+            def train_step(self, inputs, state, trainer):
+                traces.append(("train", inputs.id))
+                return super().train_step(inputs, state, trainer)
+
+            def eval_step(self, inputs, state, trainer):
+                traces.append(("eval", inputs.id))
+                return super().eval_step(inputs, state, trainer)
+
+        class Evaluator(RegressionEvaluator):
+            def update(self, inputs, output):
+                assert isinstance(inputs, WithMetadata) and inputs.id is not None
+                seen_ids.extend(inputs.id)
+                super().update(inputs, output)
+
+        trainer = FlaxTrainer(
+            train_dataloader=loader,
+            val_dataloader=loader,
+            engine=Engine(),
+            callbacks=[EvaluationCallback(Evaluator())],
+            max_epochs=1,
+        )
+        with use_rngs(42):
+            trainer.train(TestTrainingWithRegressor.FlaxRegressor(feature_dim=10), rows[:4], rows[4:])
+
+        # Python runs once per JIT trace, while evaluators run for every batch.
+        assert traces == [("train", None), ("eval", None)]
+        assert seen_ids == [str(i) for i in range(8)]
 
     @staticmethod
     def test_evaluation_returns_metrics(regression_dataset: list[RegressionExample]) -> None:

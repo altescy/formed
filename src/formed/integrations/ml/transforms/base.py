@@ -38,7 +38,7 @@ Note:
 import abc
 import dataclasses
 import typing
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from functools import partial
 from logging import getLogger
@@ -119,8 +119,8 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
 
     This function automatically registers dataclasses as JAX pytrees, enabling
     them to be used with JAX transformations like jax.jit, jax.vmap, and jax.grad.
-    It distinguishes between data fields, metadata fields, and fields to drop based
-    on field metadata and the Param/Extra field markers.
+    It distinguishes between dynamic inputs, static values and metadata that
+    only belongs to the original batch.
 
     Args:
         cls: A dataclass type to register.
@@ -130,7 +130,9 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
 
     Note:
         - If JAX is not installed, this function does nothing.
-        - Fields marked with JAX_STATIC_FIELD metadata become meta_fields.
+        - Fields marked with __is_metadata__ are omitted from the tree and
+          reconstructed as None, even if they are required constructor arguments.
+        - Fields marked with __is_static__ or JAX_STATIC_FIELD become meta_fields.
         - Fields with init=False and not marked as Param are dropped.
         - Registration is idempotent; registering twice has no effect.
         - If the class is a DataModule, recursively registers nested dataclasses.
@@ -152,31 +154,43 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
     with suppress(ImportError):
         import jax
 
-        def _is_static_field(field: dataclasses.Field) -> bool:
-            if field.metadata.get(JAX_STATIC_FIELD, False):
-                return True
+        data_fields: list[str] = []
+        static_fields: list[str] = []
+        metadata_fields: list[str] = []
+        for field in dataclasses.fields(cls):
+            if not field.init and not _is_param_field(field.type):
+                continue
             field_class = _find_dataclass_field(field.type)
-            if field_class is not None:
-                return getattr(field_class, "__is_static__", False)
-            return False
+            if field_class is not None and getattr(cls, "__is_datamodule__", False):
+                register_dataclass(field_class)
+            if getattr(field_class, "__is_metadata__", False):
+                metadata_fields.append(field.name)
+            elif field.metadata.get(JAX_STATIC_FIELD, False) or getattr(field_class, "__is_static__", False):
+                static_fields.append(field.name)
+            else:
+                data_fields.append(field.name)
 
-        if getattr(cls, "__is_datamodule__", False):
-            for field in dataclasses.fields(cls):
-                field_class = _find_dataclass_field(field.type)
-                if field_class is not None:
-                    register_dataclass(field_class)
+        if metadata_fields:
+            # JAX's dataclass registration cannot supply values for omitted required
+            # fields. Keep their values out of both the leaves and the JIT cache key.
+            keys = [(jax.tree_util.GetAttrKey(name), name) for name in data_fields]
 
-        drop_fields = [f.name for f in dataclasses.fields(cls) if not f.init and not _is_param_field(f.type)]
-        data_fields = [f.name for f in dataclasses.fields(cls) if not _is_static_field(f) and f.name not in drop_fields]
-        meta_fields = [f.name for f in dataclasses.fields(cls) if _is_static_field(f) and f.name not in drop_fields]
+            def flatten_with_keys(batch: Any) -> tuple[list[tuple[Any, Any]], tuple[Any, ...]]:
+                children = [(key, getattr(batch, name)) for key, name in keys]
+                return children, tuple(getattr(batch, name) for name in static_fields)
+
+            def unflatten(static: tuple[Any, ...], children: Iterable[Any]) -> Any:
+                return cls(
+                    **dict(zip(data_fields, children)),
+                    **dict(zip(static_fields, static)),
+                    **dict.fromkeys(metadata_fields),
+                )
+
+            jax.tree_util.register_pytree_with_keys(cls, flatten_with_keys, unflatten)
+            return cls
 
         try:
-            jax.tree_util.register_dataclass(
-                cls,
-                data_fields=data_fields,
-                meta_fields=meta_fields,
-                drop_fields=drop_fields,
-            )
+            jax.tree_util.register_dataclass(cls, data_fields=data_fields, meta_fields=static_fields)
         except ValueError as error:
             if str(error.args[0]).startswith("Duplicate custom dataclass"):
                 pass
@@ -440,6 +454,8 @@ class BaseTransform(
 
     Class Attributes:
         __is_static__: If True, indicates the batched value is static for JAX.
+        __is_metadata__: If True, the value is kept on the original batch and
+            omitted from JAX pytrees. Takes precedence over __is_static__.
         __process_parent__: If True, the accessor receives the entire parent object.
 
     Abstract Methods:
@@ -479,6 +495,7 @@ class BaseTransform(
     )
 
     __is_static__: ClassVar[bool] = False
+    __is_metadata__: ClassVar[bool] = False
     __process_parent__: ClassVar[bool] = False
 
     @abc.abstractmethod

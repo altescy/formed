@@ -6,8 +6,7 @@ local ref(name) = { type: 'ref', ref: name };
   steps: {
     train_dataset: toy.train_dataset { num_examples: 1024 },
     val_dataset: toy.val_dataset { num_examples: 256 },
-    // Omit unused IDs so each batch's static metadata stays the same under JAX JIT.
-    datamodule: toy.datamodule { datamodule+: { id: null } },
+    datamodule: toy.datamodule,
 
     model: {
       type: 'flax::train',

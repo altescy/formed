@@ -120,8 +120,9 @@ same tracking URI, database and `mlruns/` directory when resuming.
 Start with `search.jsonnet` to see what Optuna samples, scores and prunes.
 Open the adjacent `workflow.jsonnet` to see how each trial trains and
 evaluates the model. Each workflow reuses its toy model and data setup.
-The Flax workflow omits unused example IDs from batches so that changing
-IDs across batches does not trigger JAX recompilation.
+Both Flax workflows keep example IDs available to evaluators. The data
+module declares IDs with `MetadataTransform`, so changing them across
+batches does not trigger JAX recompilation.
 
 | Experiment | Search | Trial workflow | Toy definitions |
 | --- | --- | --- | --- |
