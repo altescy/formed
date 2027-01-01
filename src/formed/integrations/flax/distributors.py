@@ -95,6 +95,10 @@ class BaseDistributor(Registrable, abc.ABC, Generic[ModelInputT]):
         """
         return inputs
 
+    def gather(self, outputs: _T) -> _T:
+        """Combine the outputs of a mapped step in the original batch order."""
+        return outputs
+
     @abc.abstractmethod
     def map(self, fn: _CallableT, static_argnums: Sequence[int] = ()) -> _CallableT:
         """Map a function across devices with JIT compilation.
@@ -226,7 +230,7 @@ class DataParallelDistributor(BaseDistributor[ModelInputT]):
             Replicated data with device dimension.
 
         """
-        return flax.jax_utils.replicate(inputs)
+        return flax.jax_utils.replicate(inputs, devices=jax.local_devices()[: self._num_devices])
 
     def unreplicate(self, inputs: _T) -> _T:
         """Extract data from the first device.
@@ -239,6 +243,16 @@ class DataParallelDistributor(BaseDistributor[ModelInputT]):
 
         """
         return flax.jax_utils.unreplicate(inputs)
+
+    def gather(self, outputs: _T) -> _T:
+        """Join per-example outputs and average scalar metrics over equal-sized shards."""
+
+        def combine(x: jax.Array) -> jax.Array:
+            if x.ndim == 1:
+                return x.mean()
+            return x.reshape((x.shape[0] * x.shape[1], *x.shape[2:]))
+
+        return jax.tree_util.tree_map(combine, outputs)
 
     def map(self, fn: _CallableT, static_argnums: Sequence[int] = ()) -> _CallableT:
         """Map function across devices using pmap.

@@ -58,6 +58,12 @@ the local example count for batch-first features.
 Static metadata stays on the original batch and is never sliced by JAX.
 Select model inputs before sharding to keep IDs with the evaluator.
 
+`DataParallelDistributor` expects equal-sized shards. The trainer gathers
+per-example outputs in the original order and averages per-device scalar
+outputs such as mean loss. Override `gather` for other output conventions,
+such as sums or per-class statistics. Replicated training state is restored
+separately from the first device.
+
 ## Training metrics
 
 `FlaxTrainer` uses the callable returned by `workflow.use_reporter()` to report
