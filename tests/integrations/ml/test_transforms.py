@@ -2,7 +2,7 @@ import dataclasses
 import pickle
 import string
 from collections.abc import Sequence
-from typing import Annotated, Any, Generic, Optional, Union, assert_type
+from typing import Annotated, Any, ClassVar, Generic, Optional, Union, assert_type
 
 import numpy
 import pytest
@@ -65,6 +65,29 @@ def test_transform_defaults_are_bound_to_each_converter() -> None:
     batch = dm.batch([instance])
     assert_type(batch.id, Sequence[str])
     assert batch.id == ["a"]
+
+
+def test_transform_class_attributes_are_not_datamodule_fields() -> None:
+    shared = ScalarTransform()
+    helper = MetadataTransform()
+
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]"]):
+        config: ClassVar[ScalarTransform] = shared
+        deferred: "ClassVar[ScalarTransform]" = shared
+        unannotated = helper
+        value: ScalarTransform = ScalarTransform()
+
+    dm = Sample()
+    assert_type(dm.value, ScalarTransform)
+    assert_type(dm.config, ScalarTransform)
+    assert dm.config is dm.deferred is shared
+    assert dm.unannotated is helper
+    assert shared._field_name is helper._field_name is None
+    assert set(dm.__field_transforms__) == {"value"}
+    assert dm.value is not Sample().value
+    batch = dm.batch([{"value": 3}])
+    assert_type(batch.value, numpy.ndarray)
+    numpy.testing.assert_array_equal(batch.value, [3])
 
 
 def test_params_are_available_only_on_the_converter() -> None:
