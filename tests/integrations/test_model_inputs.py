@@ -128,6 +128,22 @@ def test_device_transfer_preserves_container_types_and_uninitialized_fields() ->
     assert isinstance(moved_shape, torch.Size) and moved_shape == shape
 
 
+def test_device_transfer_preserves_tensor_aliases_added_after_init() -> None:
+    @dataclass
+    class Features:
+        values: torch.Tensor
+
+        def __post_init__(self) -> None:
+            self.cached = self.values
+
+    original = Features(torch.ones(2))
+    moved = move_to_device(original, "meta")
+    assert moved.cached is moved.values
+    assert moved.cached.device.type == "meta"
+    assert original.cached is original.values
+    assert original.values.device.type == "cpu"
+
+
 def test_device_transfer_does_not_mutate_shared_batch() -> None:
     batch = collate([1, 2])
     inputs = project(batch)

@@ -158,7 +158,11 @@ def move_to_device(inputs: ModelInputT, device: Optional[Union[torch.device, str
             memo[key] = moved
             if moved is obj:
                 return obj
-            names = (field.name for field in dataclasses.fields(obj)) if dataclasses.is_dataclass(obj) else vars(obj)
+            # Dataclasses may have both slotted fields and attributes added
+            # by __post_init__. Visit both through the same tensor memo.
+            names = set(vars(obj)) if hasattr(obj, "__dict__") else set()
+            if dataclasses.is_dataclass(obj):
+                names.update(field.name for field in dataclasses.fields(obj))
             for name in names:
                 if not name.startswith("__") and hasattr(obj, name):
                     object.__setattr__(moved, name, _move(getattr(obj, name)))
