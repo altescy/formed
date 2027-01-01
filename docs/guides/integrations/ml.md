@@ -4,7 +4,7 @@
 
 The `formed.integrations.ml` module provides framework-agnostic machine learning utilities organized into three main components:
 
-- **Data Transformation**: Type-safe, composable transformations with automatic batching using `BaseTransform` and `DataModule`
+- **Data Transformation**: Type-safe, composable transformations with automatic batching using field transforms and `DataModule`
 - **Metrics**: Various metrics for classification, regression, and ranking tasks with a consistent interface
 - **DataLoader**: Utilities for efficient data loading and batching in training pipelines
 
@@ -14,8 +14,9 @@ The `formed.integrations.ml` module provides framework-agnostic machine learning
 
 The data transformation system provides a structured way to convert raw data into model-ready batches:
 
-- **BaseTransform**: Base class for field-level transformations (e.g., tokenization, label indexing)
-- **DataModule**: Container for composing multiple transforms with nested structure preservation
+- **BaseTransform** provides the shared interface for individual fields and entire data modules.
+- **MetadataTransform** keeps values such as example IDs in the full batch and sets them to `None` in model inputs.
+- **DataModule** combines transforms and can itself be used as a transform at any nesting depth.
 - **Transformation pipeline**: Raw data → `instance()` → batchable instances → `batch()` → batches
 
 ### Basic Example
@@ -27,7 +28,7 @@ from formed.common.iterutils import batched
 from formed.integrations import ml
 
 # Define field-level transformations using DataModule
-# Fields with BaseTransform types are automatically batched
+# Field transforms and nested data modules are automatically batched
 class TextClassificationDataModule(ml.DataModule):
     id: ml.MetadataTransform
     text: ml.Tokenizer
@@ -72,9 +73,14 @@ for batch in map(datamodule.batch, batched(train_instances, batch_size=2)):
     # )
 ```
 
-### BaseTransform
+### Field transforms
 
-`BaseTransform` is the base class for all transformations, providing two key methods:
+Use `BaseTransform` for generic code that accepts any transform, including
+a `DataModule`. Its four type arguments describe the source object, the value
+extracted by the accessor, the instance value and the batch value.
+
+Inherit from `BaseTransform` to implement a custom transform. The two
+methods also work independently of a data module.
 
 - **`instance(...)`**: Converts raw input data into a batchable instance
 - **`batch(...)`**: Converts a sequence of instances into a batch
@@ -90,11 +96,21 @@ This allows transforms to work with complex nested data structures without modif
 
 ### DataModule
 
-`DataModule` is a transformation module for handling nested data structures:
+A `DataModule` is a `BaseTransform`. Declare a nested data module just like
+any other field. For example, `text: ml.Tokenizer` lets the outer module
+apply `instance()` and `batch()` to the entire tokenizer. In model input mode,
+the nested field becomes a `Tokenizer[AsModelInput]` and its own fields
+switch modes recursively.
 
-- Inherit from `DataModule` and assign `BaseTransform` or nested `DataModule` instances to fields
-- Each field defines how that data element should be transformed
-- The structure is preserved through the transformation pipeline (raw → instance → batch)
+For a custom class `Words` that directly inherits from
+`BaseTransform[dict, str, str, Sequence[str]]`, a field declared as
+`words: Words` has type `Sequence[str]` in both batch and model input modes.
+An optional field declared as `Extra[Words]` keeps `Sequence[str] | None`.
+
+A field declared as `BaseTransform[S, T, I, B]` can also hold metadata or a
+nested data module. Its instance type is `I` and its batch type is `B`.
+In model input mode, Pyright infers `B | None | DataModule[AsModelInput]`.
+Narrow the value before using it if needed.
 
 **Key features:**
 
@@ -104,47 +120,59 @@ This allows transforms to work with complex nested data structures without modif
 
 ### Type System
 
-DataModule has three modes that control field types and behavior:
+A single DataModule class describes four views of the same fields.
 
-- **`AsConverter`**: Data transformation mode providing `instance()` and `batch()` methods
-  - This is the default mode when you create a DataModule instance
-  - Provides methods for transforming data
-- **`AsInstance`**: Data container mode for pre-batch data
-  - `instance()` returns `DataModule[AsInstance]`
-  - Represents individual examples ready for batching
-- **`AsBatch`**: Data container mode for batched data
-  - `batch()` returns `DataModule[AsBatch]`
-  - Represents batched data ready for model input
+| Mode | How to obtain it | Fields |
+| --- | --- | --- |
+| `AsConverter` | Construct the data module | Configured transforms and parameters |
+| `AsInstance` | `datamodule.instance(example)` | Values for a single example |
+| `AsBatch` | `datamodule.batch(instances)` | Batched values including metadata |
+| `AsModelInput` | `datamodule.model_inputs(batch)` | Batched values with metadata set to `None` |
 
-Proper type annotations allow type checkers to track types across transformation stages:
+Construct the converter and use its methods to create the other three
+views. The `__mode__` property is read-only. A mode annotation such as
+`AsModelInput` describes the result of a conversion.
+Declare the return types on the data module. The base class supplies all
+three methods.
+
+For a function that accepts both a batch and model inputs, use a union of
+the two views, such as `Samples[AsBatch] | Samples[AsModelInput]`. This
+keeps metadata optional inside the function and excludes converters and
+individual instances.
 
 ```python
-from typing import TypeVar
-from formed.integrations.ml import types as mlt
+from typing import Any
 
-T = TypeVar("T")
+from formed.integrations import ml
+from formed.integrations.ml import types as mlt
 
 class TextClassificationDataModule(
     ml.DataModule[
-        mlt.DataModuleModeT,                                # DataModule mode
-        T,                                                  # Type accepted by instance()
-        "TextClassificationDataModule[mlt.AsInstance]",     # Type returned by instance() / accepted by batch()
-        "TextClassificationDataModule[mlt.AsBatch]",        # Type returned by batch()
+        mlt.DataModuleModeT,
+        dict[str, Any],
+        "TextClassificationDataModule[mlt.AsInstance]",
+        "TextClassificationDataModule[mlt.AsBatch]",
+        "TextClassificationDataModule[mlt.AsModelInput]",
     ]
 ):
-    id: ml.MetadataTransform
+    id: ml.MetadataTransform[Any, str]
     text: ml.Tokenizer
     label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()
 
-...
 
-datamodule = TextClassificationDataModule(...)
-datamodule.text.surfaces      # Type checker recognizes this as TokenSequenceIndexer
-datamodule.text.surfaces.ids  # Type error!
+datamodule = TextClassificationDataModule(
+    id=ml.MetadataTransform(), text=ml.Tokenizer(), label=ml.LabelIndexer()
+)
+with datamodule.train():
+    instance = datamodule.instance({"id": "1", "text": "Hello", "label": "greeting"})
 
-batch = datamodule.batch(instances)
-batch.text.surfaces     # Now recognized as IDSequenceBatch
-batch.text.surfaces.ids # OK: numpy.ndarray
+batch = datamodule.batch([instance])
+inputs = datamodule.model_inputs(batch)
+batch.id                  # Sequence[str]
+inputs.id                 # None
+inputs.text               # Tokenizer[AsModelInput]
+inputs.text.surfaces.ids  # numpy.ndarray
+inputs.label              # numpy.ndarray | None
 ```
 
 ### Special Field Types
@@ -161,7 +189,7 @@ The ML integration provides special field descriptors for common patterns:
   - Example: `label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()`
 
 - **`Param[T]`** holds configuration or a dependency used by the converter.
-  Its type is `T` on the converter. On instances and batches,
+  Its type is `T` on the converter. On instances, batches and model inputs,
   both its type and value are `None`. Changes to a parameter do not become
   part of the JIT cache key through the input data.
   - Declare a default with `scale: ml.Param[int] = ml.Param.default(2)`.
@@ -180,10 +208,77 @@ tokenizer = ml.Tokenizer(analyzer=ml.CharacterTextAnalyzer())
 with tokenizer.train():
     instance = tokenizer.instance("abc")
 batch = tokenizer.batch([instance])
+inputs = tokenizer.model_inputs(batch)
 
-assert instance.analyzer is batch.analyzer is None
+assert instance.analyzer is batch.analyzer is inputs.analyzer is None
 assert tokenizer.reconstruct(batch) == ["abc"]
 ```
+
+### Batch metadata and model inputs
+
+A batch can contain more information than the model needs. For example,
+`ml.MetadataTransform[Any, str]` preserves an ID as a string on each instance
+and a `Sequence[str]` on the batch. Use `ml.Extra` only when the value can
+actually be absent.
+
+Call `datamodule.model_inputs(batch)` on the converter that built the batch.
+It creates a new container and recursively converts nested data modules.
+Arrays are shared with the original batch. A `MetadataTransform` field has
+both type and value `None` in model input mode. Other transforms keep their
+batched values, including static values used by the model.
+
+An `accessor` stays on the converter, including on nested data modules.
+Instances, batches and model inputs have `accessor=None`.
+
+Use the `accessor` argument to extract or format a metadata value.
+For example, given a field `id: ml.MetadataTransform[dict, str]`, configure
+its transform with the following expression.
+
+```python
+ml.MetadataTransform(accessor=lambda row: f"example-{row['id']}")
+```
+
+The field has type `str` on an instance, `Sequence[str]` on a batch and
+`None` on model inputs. Subclasses of `MetadataTransform` follow the same
+rule. The independent `__is_static__` flag controls how JAX handles the
+field when you pass a full batch to JIT.
+
+When using named transforms in workflow configuration, the field annotation
+determines which registry resolves the name. Register custom transforms on
+the base class that matches the field.
+
+| Field annotation | Example registered name |
+| --- | --- |
+| `ml.BaseTransform` | `scalar`, `metadata`, `tokenizer` |
+| `ml.DataModule` | `tokenizer` |
+
+Torch and Flax pass the full batch to the model by default. To use the
+metadata-free view, annotate the model input as
+`TextClassificationDataModule[mlt.AsModelInput]` and pass the same callable
+to the trainer and any standalone evaluation or prediction step.
+
+```python
+from formed.integrations import flax as fl
+
+trainer = fl.FlaxTrainer(
+    train_dataloader=loader,
+    batch_to_inputs=datamodule.model_inputs,
+)
+```
+
+In a workflow, use `batch_to_inputs: ref('datamodule.model_inputs')`.
+The trainer applies the conversion during both training and validation.
+Evaluators and prediction postprocessors receive the original batch, so
+they can still access example IDs.
+
+A custom `Callable[[BatchT], ModelInputT]` can convert any batch type to
+the input expected by a model. Both trainers use the type parameter order
+`[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]`. Pyright infers
+the model input type from the callable, or from the batch type when the
+callable is omitted.
+
+See [Flax and JIT compilation](../../reference/integrations/flax.md#keeping-metadata-out-of-jit-compilation)
+for the effect on compilation.
 
 ## Metrics
 

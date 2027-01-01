@@ -27,6 +27,15 @@
     - [Trainer](#formed.integrations.torch.training.trainer)
 - [Workflow](#formed.integrations.torch.workflow)
 
+## Model inputs
+
+`TorchTrainer`, `torch::evaluate` and `torch::predict` use the full batch
+by default. Pass [`batch_to_inputs=datamodule.model_inputs`](../../guides/integrations/ml.md#batch-metadata-and-model-inputs)
+to use `AsModelInput`, or supply a custom callable.
+The full batch and selected inputs move to the model's device together.
+They share tensors after transfer. Evaluators and prediction postprocessors
+receive the full batch, including metadata, alongside the model output.
+
 ::: formed.integrations.torch.context
 ::: formed.integrations.torch.dataloader
 ::: formed.integrations.torch.distributors

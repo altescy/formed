@@ -100,6 +100,7 @@ local evaluator = {
         ref('datamodule.text.surfaces.vocab_size'),
       ),
       trainer: {
+        batch_to_inputs: ref('datamodule.model_inputs'),
         train_dataloader: {
           type: 'formed.integrations.ml:DataLoader',
           sampler: { type: 'size_ordered_bucket', attribute: 'text.surfaces', batch_size: batch_size, drop_last: true },
@@ -136,6 +137,7 @@ local evaluator = {
     },
     test_metrics: {
       type: 'torch::evaluate',
+      batch_to_inputs: ref('datamodule.model_inputs'),
       model: ref('model'),
       evaluator: evaluator,
       dataset: ref('test_dataset'),

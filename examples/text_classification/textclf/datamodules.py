@@ -13,6 +13,7 @@ class TextClassificationDataModule(
         InputT,
         "TextClassificationDataModule[mlt.AsInstance, InputT, TextTransformT_co]",
         "TextClassificationDataModule[mlt.AsBatch, InputT, TextTransformT_co]",
+        "TextClassificationDataModule[mlt.AsModelInput, InputT, TextTransformT_co]",
     ],
     Generic[mlt.DataModuleModeT, InputT, TextTransformT_co],
 ):

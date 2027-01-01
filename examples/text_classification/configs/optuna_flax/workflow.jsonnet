@@ -6,8 +6,7 @@ local ref(name) = { type: 'ref', ref: name };
   steps: {
     train_dataset: toy.train_dataset { num_examples: 1024 },
     val_dataset: toy.val_dataset { num_examples: 256 },
-    // Omit unused IDs so each batch's static metadata stays the same under JAX JIT.
-    datamodule: toy.datamodule { datamodule+: { id: null } },
+    datamodule: toy.datamodule,
 
     model: {
       type: 'flax::train',
@@ -15,6 +14,7 @@ local ref(name) = { type: 'ref', ref: name };
       train_dataset: ref('train_dataset'),
       val_dataset: ref('val_dataset'),
       trainer: {
+        batch_to_inputs: toy.model.trainer.batch_to_inputs,
         train_dataloader: toy.model.trainer.train_dataloader,
         val_dataloader: toy.model.trainer.val_dataloader,
         engine: {
@@ -34,6 +34,7 @@ local ref(name) = { type: 'ref', ref: name };
     // Score the trained model on the validation split, keeping the test split unseen.
     validation: {
       type: 'flax::evaluate',
+      batch_to_inputs: toy.model.trainer.batch_to_inputs,
       model: ref('model'),
       dataset: ref('val_dataset'),
       evaluator: toy.test_metrics.evaluator,
