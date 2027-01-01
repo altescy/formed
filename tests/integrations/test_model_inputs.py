@@ -167,7 +167,7 @@ if TYPE_CHECKING:
     from typing import TypeVar
 
     from formed.integrations.flax.types import IEvaluator
-    from formed.integrations.ml.types import AsBatch, AsInstance, AsModelInput, DataModuleModeT
+    from formed.integrations.ml.types import AsBatch, AsInstance, AsModelInput, DataModuleMode, DataModuleModeT
 
     # The public transform signature still has four parameters.
     ml.BaseTransform[dict, str, str, list[str], None]  # pyright: ignore[reportInvalidTypeArguments]
@@ -193,6 +193,8 @@ if TYPE_CHECKING:
         _wrong: Fields[AsModelInput] = Fields(value=dm.value, tag=dm.tag)  # pyright: ignore[reportAssignmentType]
         Fields(value=dm.value, tag=dm.tag, _batch_size=1)  # pyright: ignore[reportCallIssue]
         Fields(value=dm.value, tag=dm.tag, _static_fields=())  # pyright: ignore[reportCallIssue]
+        Fields(value=dm.value, tag=dm.tag, __mode__=DataModuleMode.AS_MODEL_INPUT)  # pyright: ignore[reportCallIssue]
+        dm.__mode__ = DataModuleMode.AS_CONVERTER  # pyright: ignore[reportAttributeAccessIssue]
         instance.value = 1.0
         instance.value = dm.value  # pyright: ignore[reportAttributeAccessIssue]
         instance.tag = dm.tag  # pyright: ignore[reportAttributeAccessIssue]

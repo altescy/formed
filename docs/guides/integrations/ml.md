@@ -130,8 +130,8 @@ A single DataModule class describes four views of the same fields.
 | `AsModelInput` | `datamodule.model_inputs(batch)` | Batched values with metadata set to `None` |
 
 Construct the converter and use its methods to create the other three
-views. A mode annotation such as `AsModelInput` describes the result of
-a conversion. Supplying the type argument alone does not convert data.
+views. The `__mode__` property is read-only. A mode annotation such as
+`AsModelInput` describes the result of a conversion.
 Declare the return types on the data module. The base class supplies all
 three methods.
 

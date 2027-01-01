@@ -271,6 +271,21 @@ def test_annotated_markers_preserve_mode_types() -> None:
     assert dm.batch([{"tag": "a"}]).tag == ["a"]
 
 
+def test_datamodule_mode_is_read_only() -> None:
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
+        id: MetadataTransform[dict, str]
+
+    dm = Sample(id=MetadataTransform())
+    with pytest.raises(TypeError, match="__mode__"):
+        Sample(id=dm.id, __mode__=DataModuleMode.AS_MODEL_INPUT)  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError, match="__mode__"):
+        dataclasses.replace(dm, __mode__=DataModuleMode.AS_BATCH)
+    with pytest.raises(AttributeError):
+        dm.__mode__ = DataModuleMode.AS_MODEL_INPUT  # pyright: ignore[reportAttributeAccessIssue]
+    assert dm.__mode__ == DataModuleMode.AS_CONVERTER
+    assert dm.batch([{"id": "a"}]).id == ["a"]
+
+
 def test_data_mode_is_set_before_post_init_and_survives_replace() -> None:
     class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
         scale: Param[int] = Param.default(2)
@@ -293,13 +308,16 @@ def test_data_mode_is_set_before_post_init_and_survives_replace() -> None:
     assert_type(instance, Sample[AsInstance])
     assert_type(batch, Sample[AsBatch])
     assert_type(inputs, Sample[AsModelInput])
+    assert_type(instance.__mode__, AsInstance)
+    assert_type(batch.__mode__, AsBatch)
+    assert_type(inputs.__mode__, AsModelInput)
     assert instance.__mode__ == DataModuleMode.AS_INSTANCE
     assert batch.__mode__ == DataModuleMode.AS_BATCH
     assert inputs.__mode__ == DataModuleMode.AS_MODEL_INPUT
     assert len(batch) == len(inputs) == 1
 
     restored = Sample.__new__(Sample)
-    restored.__setstate__({**dm.__getstate__(), "__mode__": None})
+    restored.__setstate__({"__mode__": None, "value": dm.value, "scale": 2})
     assert restored.__mode__ == DataModuleMode.AS_CONVERTER
     assert restored.instance({"value": 3}).value == 3
 
