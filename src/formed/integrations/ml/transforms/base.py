@@ -5,16 +5,17 @@ data transformations in machine learning pipelines. It supports both single-inst
 and batched processing with strong type guarantees.
 
 Key Components:
-    - BaseTransform: Abstract base class for all transformations
+    - BaseTransform: Common interface for field transforms and nested data modules
+    - MetadataTransform: Fields retained only in instances and full batches
     - DataModule: Composable data transformation container
     - Extra: Descriptor for optional fields (e.g., labels in test data)
-    - Param: Descriptor for non-transformed parameters
+    - Param: Converter-only configuration and dependencies
     - register_dataclass: Function to register dataclasses with JAX pytree
 
 Design Patterns:
     - Descriptor protocol for field access control
     - Generic type parameters for type safety
-    - Mode-based behavior (AsInstance, AsBatch, AsConverter)
+    - Mode-based behavior (AsInstance, AsBatch, AsModelInput, AsConverter)
     - Automatic JAX pytree registration for compatibility with jax.jit/jax.vmap
 
 Examples:
@@ -38,7 +39,7 @@ Note:
 import abc
 import dataclasses
 import typing
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from copy import deepcopy
 from functools import cache, partial
@@ -46,7 +47,7 @@ from logging import getLogger
 from os import PathLike
 from pathlib import Path
 from types import UnionType
-from typing import Any, ClassVar, Final, Generic, Literal, Optional, Self, Union, cast, overload
+from typing import Any, ClassVar, Final, Generic, Literal, NamedTuple, Optional, Protocol, Self, Union, cast, overload
 
 import cloudpickle
 from colt import Registrable
@@ -59,6 +60,7 @@ from ..types import (
     AsBatch,
     AsConverter,
     AsInstance,
+    AsModelInput,
     BatchT,
     BatchT_co,
     DataModuleMode,
@@ -66,9 +68,14 @@ from ..types import (
     InstanceT_co,
 )
 
+if typing.TYPE_CHECKING:
+    from .basic import MetadataTransform
+
 logger = getLogger(__name__)
 
 
+# Infer the nested module's model input independently of the enclosing module's _ModelInputT.
+_FieldInputT = TypeVar("_FieldInputT", bound="DataModule[AsModelInput]")
 _S = TypeVar("_S", default=Any)
 _T = TypeVar("_T", default=Any)
 _T_co = TypeVar("_T_co", covariant=True)
@@ -119,13 +126,61 @@ def _find_dataclass_field(annotation: Any) -> type | None:
     return None
 
 
+class _ConverterRef:
+    """Keep the fitted converter intact across JAX transformations, keyed by identity."""
+
+    def __init__(self, converter: "DataModule") -> None:
+        self.converter = converter
+
+    def __hash__(self) -> int:
+        return id(self.converter)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _ConverterRef) and self.converter is other.converter
+
+
+def _register_datamodule(cls: type, fields: Sequence[dataclasses.Field]) -> None:
+    import jax
+
+    # Keep mode, size and the converter's static field selection in the auxiliary data.
+    keys = {}
+    for field in fields:
+        if field.name == "_state":
+            continue
+        keys[field.name] = jax.tree_util.GetAttrKey(field.name)
+        if not _has_marker(field.type, Param):
+            field_class = _find_dataclass_field(field.type)
+            if field_class is not None:
+                register_dataclass(field_class)
+
+    def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], _ConverterRef | tuple[Any, ...]]:
+        if obj.__mode__ == DataModuleMode.AS_CONVERTER:
+            # Fitted transforms contain host-only state, including init=False fields.
+            return [], _ConverterRef(obj)
+        static = obj._state.static_fields
+        children = [(key, getattr(obj, name)) for name, key in keys.items() if name not in static]
+        values = tuple(getattr(obj, name) for name in static)
+        return children, (obj._state, values)
+
+    def unflatten(aux: _ConverterRef | tuple[Any, ...], children: Iterable[Any]) -> Any:
+        if isinstance(aux, _ConverterRef):
+            return aux.converter
+        state, values = aux
+        static = dict(zip(state.static_fields, values, strict=True))
+        names = (name for name in keys if name not in static)
+        data = dict(zip(names, children, strict=True))
+        return cls(_state=state, **data, **static)
+
+    jax.tree_util.register_pytree_with_keys(cls, flatten_with_keys, unflatten)
+
+
 def register_dataclass(cls: _TypeT) -> _TypeT:
     """Register a dataclass with JAX pytree if JAX is available.
 
     This function automatically registers dataclasses as JAX pytrees, enabling
     them to be used with JAX transformations like jax.jit, jax.vmap, and jax.grad.
-    It distinguishes between data fields, metadata fields, and fields to drop based
-    on field metadata and the Param/Extra field markers.
+    Static fields participate in the JIT cache key. Data modules also retain
+    their mode and batch size across pytree round trips.
 
     Args:
         cls: A dataclass type to register.
@@ -135,8 +190,8 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
 
     Note:
         - If JAX is not installed, this function does nothing.
-        - Fields marked with JAX_STATIC_FIELD metadata become meta_fields.
-        - Fields with init=False and not marked as Param are dropped.
+        - Fields marked with __is_static__ or JAX_STATIC_FIELD become meta_fields.
+        - Fitted converters stay on the host. Batch size is preserved as pytree metadata.
         - Registration is idempotent; registering twice has no effect.
         - If the class is a DataModule, recursively registers nested dataclasses.
 
@@ -157,31 +212,20 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
     with suppress(ImportError):
         import jax
 
-        def _is_static_field(field: dataclasses.Field) -> bool:
-            if field.metadata.get(JAX_STATIC_FIELD, False):
-                return True
-            field_class = _find_dataclass_field(field.type)
-            if field_class is not None:
-                return getattr(field_class, "__is_static__", False)
-            return False
-
+        fields = [field for field in dataclasses.fields(cls) if field.init]
         if getattr(cls, "__is_datamodule__", False):
-            for field in dataclasses.fields(cls):
-                field_class = _find_dataclass_field(field.type)
-                if field_class is not None:
-                    register_dataclass(field_class)
+            _register_datamodule(cls, fields)
+            return cls
 
-        drop_fields = [f.name for f in dataclasses.fields(cls) if not f.init and not _has_marker(f.type, Param)]
-        data_fields = [f.name for f in dataclasses.fields(cls) if not _is_static_field(f) and f.name not in drop_fields]
-        meta_fields = [f.name for f in dataclasses.fields(cls) if _is_static_field(f) and f.name not in drop_fields]
-
+        static_fields = [
+            field.name
+            for field in fields
+            if field.metadata.get(JAX_STATIC_FIELD, False)
+            or getattr(_find_dataclass_field(field.type), "__is_static__", False)
+        ]
+        data_fields = [field.name for field in fields if field.name not in static_fields]
         try:
-            jax.tree_util.register_dataclass(
-                cls,
-                data_fields=data_fields,
-                meta_fields=meta_fields,
-                drop_fields=drop_fields,
-            )
+            jax.tree_util.register_dataclass(cls, data_fields=data_fields, meta_fields=static_fields)
         except ValueError as error:
             if str(error.args[0]).startswith("Duplicate custom dataclass"):
                 pass
@@ -189,6 +233,25 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
                 raise
 
     return cls
+
+
+class _AcceptsBaseTransform(Protocol):
+    """Identify descriptors declared with the general BaseTransform interface.
+
+    In converter mode, __set__ uses Self. A concrete transform therefore
+    rejects an arbitrary BaseTransform.
+    """
+
+    def __set__(self, instance: "DataModule[AsConverter]", value: "BaseTransform") -> None: ...
+
+
+_Mode = TypeVar("_Mode", bound=DataModuleMode, contravariant=True)
+
+
+class _Field(Protocol[_Mode, _T_co]):
+    """Read a descriptor in one mode, including each member of a union."""
+
+    def __get__(self, instance: "DataModule[_Mode]", owner: type["DataModule[_Mode]"]) -> _T_co: ...
 
 
 class Extra(Generic[_BaseTransformT_co]):
@@ -270,6 +333,15 @@ class Extra(Generic[_BaseTransformT_co]):
         value: _BaseTransformT | None,
     ) -> None: ...
 
+    # The converter exposes the optional transform. Read its model input
+    # type before adding None for an absent field.
+    @overload
+    def __get__(
+        self: "_Field[AsConverter, _Field[AsModelInput, _T] | None]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> _T | None: ...
+
     @overload
     def __get__(
         self: "Extra[BaseTransform[Any, Any, Any, BatchT]]",
@@ -301,8 +373,8 @@ class Extra(Generic[_BaseTransformT_co]):
 class Param(Generic[_T_co]):
     """Configuration or a dependency used only by the data module converter.
 
-    A converter exposes the supplied value as T. Instances and batches
-    expose None. Even a BaseTransform supplied as a parameter is kept
+    A converter exposes the supplied value as T. Instances, batches and model
+    inputs expose None. Even a BaseTransform supplied as a parameter is kept
     out of the field transformation pipeline.
 
     Examples:
@@ -368,8 +440,8 @@ class Param(Generic[_T_co]):
     @overload
     def __get__(
         self,
-        instance: "DataModule[AsInstance | AsBatch]",
-        owner: type["DataModule[AsInstance | AsBatch]"],
+        instance: "DataModule[AsInstance | AsBatch | AsModelInput]",
+        owner: type["DataModule[AsInstance | AsBatch | AsModelInput]"],
     ) -> None: ...
 
     @overload
@@ -402,7 +474,7 @@ class BaseTransform(
     abc.ABC,
     metaclass=BaseTransformMeta,
 ):
-    """Abstract base class for data transformations.
+    """Common interface for field transforms, metadata and nested data modules.
 
     BaseTransform provides a two-stage transformation pipeline:
     1. Instance transformation: Convert raw data to per-instance representation
@@ -496,6 +568,10 @@ class BaseTransform(
         """
         raise NotImplementedError("Subclasses must implement this method")
 
+    def _model_input(self, batch: object, /) -> object:
+        """Project this field's batched value when its parent builds model inputs."""
+        return batch
+
     def __call__(self, data: _S, /) -> InstanceT_co | None:
         value = self._get_input_value(data)
         if self._extra and value is None:
@@ -527,6 +603,36 @@ class BaseTransform(
         self._parent = owner
         self._field_name = name
         self._extra = name in owner.__get_extra_fields__()
+
+    # Check specialized model input types first, then broad BaseTransform
+    # annotations. Other concrete transforms keep their batch type.
+    @overload
+    def __get__(
+        self: "MetadataTransform[_S, _T]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> None: ...
+
+    @overload
+    def __get__(
+        self: "DataModule[Any, Any, Any, Any, _FieldInputT]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> _FieldInputT: ...
+
+    @overload
+    def __get__(
+        self: "_AcceptsBaseTransform",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> "BatchT_co | None | DataModule[AsModelInput]": ...
+
+    @overload
+    def __get__(
+        self,
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> BatchT_co: ...
 
     @overload
     def __get__(
@@ -668,33 +774,45 @@ class BaseTransform(
 
 _InstanceT = TypeVar("_InstanceT", bound="DataModule[AsInstance]", default=Any)
 _BatchT = TypeVar("_BatchT", bound="DataModule[AsBatch]", default=Any)
+_ModelInputT = TypeVar("_ModelInputT", bound="DataModule[AsModelInput]", default=Any)
 _DataModuleModeT_co = TypeVar("_DataModuleModeT_co", bound=DataModuleMode, covariant=True)
+
+
+class _DataModuleState(NamedTuple, Generic[_DataModuleModeT_co]):
+    """Internal state carried through dataclass replacement and pytree reconstruction."""
+
+    mode: _DataModuleModeT_co
+    batch_size: int | None = None
+    static_fields: tuple[str, ...] = ()
 
 
 class DataModule(
     BaseTransform[_T, _T, _InstanceT, _BatchT],
-    Generic[_DataModuleModeT_co, _T, _InstanceT, _BatchT],
+    Generic[_DataModuleModeT_co, _T, _InstanceT, _BatchT, _ModelInputT],
 ):
     """Composable container for multiple data transformations with mode-based behavior.
 
-    DataModule orchestrates multiple BaseTransform fields and switches between three modes:
+    DataModule orchestrates field transforms and switches between four modes:
     - AsConverter: Configuration mode, holds transform logic
     - AsInstance: Single data point after per-instance transformation
     - AsBatch: Multiple instances collated into batched tensors
+    - AsModelInput: Batched values with metadata removed
 
     This enables a single class definition to represent raw data, transformed instances,
     and batched tensors with full type safety.
 
     Type Parameters:
-        _DataModuleModeT_co: Current mode (AsConverter, AsInstance, or AsBatch)
+        _DataModuleModeT_co: Current mode (AsConverter, AsInstance, AsBatch, or AsModelInput)
         _T: Input data type
         _InstanceT: Instance mode type (self when mode=AsInstance)
         _BatchT: Batch mode type (self when mode=AsBatch)
+        _ModelInputT: Model input mode type (self when mode=AsModelInput)
 
     Field Types:
-        - Regular fields: BaseTransform subclasses that transform data
+        - Regular fields: BaseTransform subclasses and nested data modules
+        - Metadata fields: MetadataTransform subclasses omitted from model inputs
         - Extra fields: Optional transforms (e.g., labels for test data)
-        - Param fields: Non-transformed parameters that pass through unchanged
+        - Param fields: Converter-only dependencies set to None in all data modes
 
     Examples:
         >>> @dataclasses.dataclass
@@ -738,12 +856,15 @@ class DataModule(
 
     __is_datamodule__: ClassVar[Literal[True]] = True
 
-    _batch_size: int | None = dataclasses.field(
-        default=None, init=False, repr=False, compare=False, metadata={JAX_STATIC_FIELD: True}
+    # Only converters use the default. Keeping its literal type lets Pyright
+    # reject construction of a data mode without a conversion.
+    _state: _DataModuleState[_DataModuleModeT_co] = dataclasses.field(  # pyright: ignore[reportAssignmentType]
+        default=_DataModuleState[AsConverter](DataModuleMode.AS_CONVERTER), repr=False, compare=False
     )
-    __mode__: _DataModuleModeT_co | None = dataclasses.field(
-        default=None, init=False, repr=False, compare=False, metadata={JAX_STATIC_FIELD: True}
-    )
+
+    @property
+    def __mode__(self) -> _DataModuleModeT_co:
+        return self._state.mode
 
     @classmethod
     @cache
@@ -758,31 +879,45 @@ class DataModule(
         return {f.name: f for f in dataclasses.fields(cls) if _has_marker(types[f.name], Extra)}
 
     def __post_init__(self) -> None:
-        if self.__mode__ not in (None, DataModuleMode.AS_CONVERTER):
+        if self.__mode__ != DataModuleMode.AS_CONVERTER:
+            self.accessor = None
+            for name in self.__get_param_fields__():
+                setattr(self, name, None)
             return
+
+        self._bind_transforms()
+
+    def _bind_transforms(self) -> None:
+        params = self.__get_param_fields__()
+        static_fields: list[str] = []
         for field in dataclasses.fields(self):
-            if field.name in self.__get_param_fields__():
+            if field.name in params:
                 continue
             value = getattr(self, field.name)
             if isinstance(value, BaseTransform):
                 value.__set_name__(self.__class__, field.name)
+            if field.init and (field.metadata.get(JAX_STATIC_FIELD) or getattr(type(value), "__is_static__", False)):
+                static_fields.append(field.name)
+        self._state = self._state._replace(static_fields=tuple(static_fields))
 
     @property
     def __field_transforms__(self) -> Mapping[str, BaseTransform]:
-        assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
-            "Field transforms are only available in converter mode"
-        )
-        return {
-            field.name: getattr(self, field.name)
-            for field in dataclasses.fields(self)
-            if field.name not in self.__get_param_fields__() and isinstance(getattr(self, field.name), BaseTransform)
-        }
+        assert self.__mode__ == DataModuleMode.AS_CONVERTER, "Field transforms are only available in converter mode"
+        params = self.__get_param_fields__()
+        transforms = {}
+        for field in dataclasses.fields(self):
+            if field.name in params:
+                continue
+            value = getattr(self, field.name)
+            if isinstance(value, BaseTransform):
+                transforms[field.name] = value
+        return transforms
 
     @contextmanager
     def train(self) -> Iterator[None]:
         """Context manager to enable training mode for all field transforms.
 
-        This propagates training mode to all BaseTransform fields, allowing them
+        This propagates training mode to all field transforms, allowing them
         to build state (e.g., vocabularies) from training data.
 
         Yields:
@@ -798,7 +933,7 @@ class DataModule(
             Can only be called in AsConverter mode.
 
         """
-        assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
+        assert self.__mode__ == DataModuleMode.AS_CONVERTER, (
             "DataModule must be in converter mode to enter training mode"
         )
         with ExitStack() as stack:
@@ -830,7 +965,7 @@ class DataModule(
             - Extra fields can be `None` if data is missing
 
         """
-        assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
+        assert self.__mode__ == DataModuleMode.AS_CONVERTER, (
             "DataModule must be in converter mode to create an instance"
         )
 
@@ -838,12 +973,9 @@ class DataModule(
         for name, transform in self.__field_transforms__.items():
             fields[name] = transform(obj)
 
-        instance = cast(_InstanceT, dataclasses.replace(self, **fields))
-        setattr(instance, "__mode__", DataModuleMode.AS_INSTANCE)
-        for name in self.__get_param_fields__():
-            setattr(instance, name, None)
-
-        return instance
+        state = _DataModuleState[AsInstance](DataModuleMode.AS_INSTANCE, static_fields=self._state.static_fields)
+        instance = dataclasses.replace(self, _state=state, **fields)
+        return cast(_InstanceT, instance)
 
     def batch(self: "DataModule[AsConverter]", instances: Sequence[_T | _InstanceT]) -> _BatchT:
         """Collate multiple instances into a batched representation.
@@ -870,12 +1002,13 @@ class DataModule(
             - Can only be called in `AsConverter` mode
             - Automatically converts raw data to instances if needed
             - Returns a new `DataModule` with `mode=AsBatch`
-            - Extra fields are `None` if all instances have None for that field
+            - Extra fields must be present for every instance or absent for the entire batch.
+
+        Raises:
+            ValueError: An extra field is present for only part of the batch.
 
         """
-        assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
-            "DataModule must be in converter mode to create a batch"
-        )
+        assert self.__mode__ == DataModuleMode.AS_CONVERTER, "DataModule must be in converter mode to create a batch"
 
         instances = [item if isinstance(item, DataModule) else self.instance(item) for item in instances]
         fields = {}
@@ -894,12 +1027,9 @@ class DataModule(
                     )
             fields[name] = transform.batch(values)
 
-        batch = cast(_BatchT, dataclasses.replace(self, **fields))
-        setattr(batch, "__mode__", DataModuleMode.AS_BATCH)
-        for name in self.__get_param_fields__():
-            setattr(batch, name, None)
-        batch._batch_size = len(instances)
-        return batch
+        state = _DataModuleState[AsBatch](DataModuleMode.AS_BATCH, len(instances), self._state.static_fields)
+        batch = dataclasses.replace(self, _state=state, **fields)
+        return cast(_BatchT, batch)
 
     def __call__(self, data: _T | _InstanceT, /) -> _InstanceT | None:
         if isinstance(data, self.__class__) and data.__mode__ == DataModuleMode.AS_INSTANCE:
@@ -915,16 +1045,58 @@ class DataModule(
             return data
         return super()._get_input_value(data)
 
-    def __len__(self: "DataModule[AsBatch]") -> int:
-        assert self.__mode__ == DataModuleMode.AS_BATCH, "Length is only available in batch mode"
-        assert self._batch_size is not None, "Batch size is not set"
-        return self._batch_size
+    def _model_input(self: "DataModule[AsConverter]", batch: object, /) -> _ModelInputT:
+        return self.model_inputs(cast(_BatchT, batch))
+
+    def model_inputs(self: "DataModule[AsConverter]", batch: _BatchT, /) -> _ModelInputT:
+        """Build model inputs from a complete batch without modifying its fields.
+
+        Nested data modules switch modes recursively. Metadata becomes None
+        and ordinary batched values (including arrays) are shared with the batch.
+        """
+        if self.__mode__ != DataModuleMode.AS_CONVERTER:
+            raise TypeError("model_inputs must be called on a converter")
+        if type(self) is not type(batch) or batch.__mode__ != DataModuleMode.AS_BATCH:
+            raise TypeError(f"Expected a batch of {type(self).__name__}")
+
+        transforms = self.__field_transforms__
+        for name in self.__get_extra_fields__().keys() - transforms.keys():
+            if getattr(batch, name) is not None:
+                raise ValueError(f"No transform configured for populated extra field {name!r}")
+
+        updates: dict[str, object] = {}
+        for name, transform in transforms.items():
+            value = getattr(batch, name)
+            if value is not None:
+                updates[name] = transform._model_input(value)
+
+        state = _DataModuleState[AsModelInput](
+            DataModuleMode.AS_MODEL_INPUT, batch._state.batch_size, batch._state.static_fields
+        )
+        inputs = dataclasses.replace(batch, _state=state, **updates)
+        return cast(_ModelInputT, inputs)
+
+    def __len__(self: "DataModule[AsBatch | AsModelInput]") -> int:
+        assert self.__mode__ in (DataModuleMode.AS_BATCH, DataModuleMode.AS_MODEL_INPUT), (
+            "Length is only available for batches and model inputs"
+        )
+        if self._state.batch_size is None:
+            raise ValueError("Batch size is not set")
+        return self._state.batch_size
 
     def __getstate__(self) -> Mapping[str, Any]:
         return {field.name: getattr(self, field.name) for field in dataclasses.fields(self)}
 
     def __setstate__(self, state: Mapping[str, Any]) -> None:
-        setattr(self, "__mode__", state.get("__mode__", None))
         for field in dataclasses.fields(self):
             if field.name in state:
                 setattr(self, field.name, state[field.name])
+        # Older converters used separate fields and stored None for the converter mode.
+        if "_state" not in state:
+            self._state = _DataModuleState[Any](
+                state.get("__mode__") or DataModuleMode.AS_CONVERTER,
+                state.get("_batch_size"),
+                state.get("_static_fields", ()),
+            )
+            if self.__mode__ == DataModuleMode.AS_CONVERTER and "_static_fields" not in state:
+                self._bind_transforms()

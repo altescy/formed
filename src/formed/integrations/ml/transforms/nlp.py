@@ -50,6 +50,7 @@ from ..types import (  # noqa: F401
     AsBatch,
     AsConverter,
     AsInstance,
+    AsModelInput,
     DataModuleModeT,
     IDSequenceBatch,
     IIDSequenceBatch,
@@ -412,12 +413,14 @@ class TokenCharactersIndexer(TokenSequenceIndexer[_S], Generic[_S]):
 
 
 @BaseTransform.register("tokenizer")
+@DataModule.register("tokenizer")
 class Tokenizer(
     DataModule[
         DataModuleModeT,
         Union[str, Sequence[str], AnalyzedText],
         "Tokenizer[AsInstance]",
         "Tokenizer[AsBatch]",
+        "Tokenizer[AsModelInput]",
     ],
     Generic[DataModuleModeT],
 ):
@@ -429,13 +432,14 @@ class Tokenizer(
     to indexed representations suitable for neural models.
 
     Type Parameters:
-        DataModuleModeT: Current mode (AsConverter, AsInstance, or AsBatch)
+        DataModuleModeT: Current mode (AsConverter, AsInstance, AsBatch, or AsModelInput)
 
     Attributes:
         surfaces: Required token sequence indexer for surface forms (words).
         postags: Optional indexer for part-of-speech tags.
         characters: Optional character-level indexer for tokens.
-        analyzer: Text analyzer providing analysis, tokenization, and detokenization.
+        analyzer: Converter parameter used by instance() and reconstruct().
+            Instances, batches and model inputs expose None.
 
     Examples:
         >>> # Basic tokenization
