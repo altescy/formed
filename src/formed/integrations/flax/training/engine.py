@@ -183,7 +183,9 @@ class DefaultFlaxTrainingEngine(FlaxTrainingEngine[ModelInputT, ModelOutputT, Mo
         state: TrainState,
         trainer: "FlaxTrainer[Any, ModelInputT, ModelOutputT, ModelParamsT]",
     ) -> tuple[TrainState, ModelOutputT]:
-        def step(state: TrainState, inputs: ModelInputT) -> tuple[TrainState, ModelOutputT]:
+        def step(
+            state: "TrainState[BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT]]", inputs: ModelInputT
+        ) -> tuple[TrainState, ModelOutputT]:
             model = nnx.merge(state.graphdef, state.params, *state.additional_states)
             model.train()
 
