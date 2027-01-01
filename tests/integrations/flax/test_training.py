@@ -149,9 +149,8 @@ def test_model_inputs_exclude_ids_before_jit() -> None:
         id: MetadataTransform[dict, str]
         value: ScalarTransform
 
-        @staticmethod
-        def model_inputs(batch: "Batch[AsBatch]") -> Inputs:
-            return Inputs(batch.value)
+        def model_inputs(self: "Batch[AsBatch]") -> Inputs:
+            return Inputs(self.value)
 
     class Model(BaseFlaxModel[Inputs, RegressorOutput]):
         def __init__(self) -> None:
@@ -192,7 +191,6 @@ def test_model_inputs_exclude_ids_before_jit() -> None:
     trainer = FlaxTrainer(
         train_dataloader=loader,
         val_dataloader=loader,
-        batch_to_inputs=dm.model_inputs,
         engine=Engine(),
         callbacks=[EvaluationCallback(Evaluator())],
         max_epochs=1,
@@ -203,7 +201,7 @@ def test_model_inputs_exclude_ids_before_jit() -> None:
         assert traces == ["train", "eval"]
         assert seen_ids == [str(i) for i in range(8)]
         seen_ids.clear()
-        evaluate_flax_model(model, Evaluator(), rows, loader, batch_to_inputs=dm.model_inputs, random_seed=42)
+        evaluate_flax_model(model, Evaluator(), rows, loader, random_seed=42)
         assert seen_ids == [str(i) for i in range(8)]
 
 

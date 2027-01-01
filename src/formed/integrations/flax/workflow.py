@@ -38,7 +38,7 @@ from flax import nnx
 
 from formed.common.ctxutils import closing
 from formed.common.rich import progress
-from formed.integrations._model_inputs import identity
+from formed.integrations._model_inputs import default_model_inputs
 from formed.workflow import Format, Metrics, step, use_step_logger
 from formed.workflow.colt import COLT_BUILDER, COLT_TYPEKEY
 from formed.workflow.utils import WorkflowJSONDecoder, WorkflowJSONEncoder
@@ -145,7 +145,7 @@ def evaluate_flax_model(
     params: ModelParamsT | None = None,
     random_seed: int | None = None,
     *,
-    batch_to_inputs: Callable[[BatchT], ModelInputT] = identity,
+    batch_to_inputs: Callable[[BatchT], ModelInputT] = default_model_inputs,
 ) -> Metrics:
     """Evaluate a Flax model on a dataset using the provided evaluator.
 
@@ -154,7 +154,8 @@ def evaluate_flax_model(
         evaluator: Evaluator to compute metrics.
         dataset: Dataset items for evaluation.
         dataloader: DataLoader that collates items into complete batches.
-        batch_to_inputs: Optional projection from the complete batch to model inputs.
+        batch_to_inputs: Optional conversion that overrides `batch.model_inputs()`.
+            If neither is defined, the model receives the complete batch.
         params: Optional model parameters to use for evaluation.
 
     Returns:

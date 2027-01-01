@@ -14,7 +14,6 @@ local ref(name) = { type: 'ref', ref: name };
       train_dataset: ref('train_dataset'),
       val_dataset: ref('val_dataset'),
       trainer: {
-        batch_to_inputs: ref('datamodule.model_inputs'),
         train_dataloader: toy.model.trainer.train_dataloader,
         val_dataloader: toy.model.trainer.val_dataloader,
         engine: {
@@ -34,7 +33,6 @@ local ref(name) = { type: 'ref', ref: name };
     // Score the trained model on the validation split, keeping the test split unseen.
     validation: {
       type: 'flax::evaluate',
-      batch_to_inputs: ref('datamodule.model_inputs'),
       model: ref('model'),
       dataset: ref('val_dataset'),
       evaluator: toy.test_metrics.evaluator,

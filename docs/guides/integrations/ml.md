@@ -119,8 +119,16 @@ DataModule has three modes that control field types and behavior:
 Proper type annotations allow type checkers to track types across transformation stages:
 
 ```python
-from typing import Any
+from typing import Any, NamedTuple
+
+import numpy
+
+from formed.integrations import ml
 from formed.integrations.ml import types as mlt
+
+class TextClassifierInput(NamedTuple):
+    text: ml.Tokenizer[mlt.AsBatch]
+    label: numpy.ndarray | None
 
 class TextClassificationDataModule(
     ml.DataModule[
@@ -134,6 +142,9 @@ class TextClassificationDataModule(
     text: ml.Tokenizer
     label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()
 
+    def model_inputs(self: "TextClassificationDataModule[mlt.AsBatch]") -> TextClassifierInput:
+        return TextClassifierInput(self.text, self.label)
+
 ...
 
 datamodule = TextClassificationDataModule(...)
@@ -143,6 +154,8 @@ datamodule.text.surfaces.ids  # Type error!
 batch = datamodule.batch(instances)
 batch.text.surfaces     # Now recognized as IDSequenceBatch
 batch.text.surfaces.ids # OK: numpy.ndarray
+batch.id                # Sequence[str]
+batch.model_inputs()    # TextClassifierInput
 ```
 
 ### Special Field Types
@@ -165,37 +178,30 @@ A batch can contain more information than the model needs. For example,
 and a `Sequence[str]` on the batch. Use `ml.Extra` only when the value can
 actually be absent.
 
-Define the model's input type alongside the data module and select its
-fields with a typed function. For the text classifier above, the model
-needs the tokenized text and an optional label.
+Define `model_inputs` once on the data module, as in the example above.
+Annotating `self` with `AsBatch` lets the type checker catch calls on the
+converter or a single instance. Use the method's return type
+(`TextClassifierInput` here) as the first type argument of `BaseFlaxModel`
+or `BaseTorchModel`.
 
-```python
-from typing import NamedTuple
+Both trainers, standalone evaluation steps and Torch prediction call
+`batch.model_inputs()` automatically before sharding or device transfer.
+Evaluators and prediction postprocessors still receive the original batch,
+including its IDs. No extra workflow configuration is needed.
 
-import numpy
-
-class TextClassifierInput(NamedTuple):
-    text: ml.Tokenizer[mlt.AsBatch]
-    label: numpy.ndarray | None
-
-def model_inputs(batch: TextClassificationDataModule[mlt.AsBatch]) -> TextClassifierInput:
-    return TextClassifierInput(batch.text, batch.label)
-```
-
-Use `TextClassifierInput` as the first type argument of `BaseFlaxModel` or
-`BaseTorchModel`. Pass `batch_to_inputs=model_inputs` to the trainer and to
-standalone evaluation or prediction steps. The trainer applies the function
-to each batch before sharding or device transfer. Evaluators and prediction
-postprocessors still receive the original batch, including the IDs.
-If the batch already matches the model input, omit `batch_to_inputs`.
+If the batch has no `model_inputs` method, the model receives the full
+batch. To override either behavior for a particular model, pass a
+`batch_to_inputs` callable. It receives the original batch and replaces
+the automatic conversion.
 
 Both trainers use the type parameter order
-`[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]`. For an existing
-four-argument annotation that uses the full batch as input, repeat that
-batch type in the second and third positions.
+`[ItemT, BatchT, ModelInputT, ModelOutputT, ModelParamsT]`. Let Pyright
+infer the input type from the data loader when possible. If you specify
+it yourself, use the return type of `model_inputs`. Pyright can also accept
+the full batch type in an explicit annotation or a standalone evaluation
+call, even when the method exists. To actually pass the full batch in that
+case, use `batch_to_inputs=lambda batch: batch`.
 
-For a workflow, define `model_inputs` as a static method of the data module
-and reference it with `batch_to_inputs: ref('datamodule.model_inputs')`.
 See [Flax and JIT compilation](../../reference/integrations/flax.md#keeping-metadata-out-of-jit-compilation)
 for the effect on compilation.
 

@@ -120,8 +120,8 @@ same tracking URI, database and `mlruns/` directory when resuming.
 Start with `search.jsonnet` to see what Optuna samples, scores and prunes.
 Open the adjacent `workflow.jsonnet` to see how each trial trains and
 evaluates the model. Each workflow reuses its toy model and data setup.
-Both backends use `batch_to_inputs: ref('datamodule.model_inputs')` during
-training and evaluation. Evaluators can access example IDs, while the Flax
+Both backends automatically call `batch.model_inputs()` during training
+and evaluation. Evaluators can access example IDs, while the Flax
 training step can reuse its compiled code when only the IDs change.
 
 | Experiment | Search | Trial workflow | Toy definitions |
@@ -291,9 +291,8 @@ class TextClassifierInput(NamedTuple):
     label: numpy.ndarray | None
 
 # Inside TextClassificationDataModule
-@staticmethod
-def model_inputs(batch: "TextClassificationDataModule[mlt.AsBatch]") -> TextClassifierInput:
-    return TextClassifierInput(batch.text, batch.label)
+def model_inputs(self: "TextClassificationDataModule[mlt.AsBatch]") -> TextClassifierInput:
+    return TextClassifierInput(self.text, self.label)
 ```
 
 **Features:**

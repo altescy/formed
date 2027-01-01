@@ -24,6 +24,12 @@ class Batch(NamedTuple):
     values: torch.Tensor
 
 
+class AutoBatch(Batch):
+    @staticmethod
+    def model_inputs(batch: "AutoBatch") -> Inputs:
+        return Inputs(batch.values)
+
+
 def collate(items: Sequence[int]) -> Batch:
     return Batch([str(i) for i in items], torch.tensor(items, dtype=torch.float32))
 
@@ -60,13 +66,15 @@ class Evaluator:
 
 
 def test_torch_projection_preserves_batches_for_metrics_and_predictions() -> None:
-    loader = ml.DataLoader(ml.BasicBatchSampler(batch_size=2), collate)
+    def collate_auto(items: Sequence[int]) -> AutoBatch:
+        return AutoBatch(*collate(items))
+
+    loader = ml.DataLoader(ml.BasicBatchSampler(batch_size=2), collate_auto)
     evaluator = Evaluator()
     model = Model()
     trainer = ft.TorchTrainer(
         train_dataloader=loader,
         val_dataloader=loader,
-        batch_to_inputs=project,
         engine=ft.DefaultTorchTrainingEngine(optimizer=lambda params: torch.optim.SGD(params, lr=0.01)),
         callbacks=[ft.EvaluationCallback(evaluator)],
         distributor=ft.SingleDeviceDistributor("cpu"),
@@ -75,10 +83,20 @@ def test_torch_projection_preserves_batches_for_metrics_and_predictions() -> Non
     trainer.train(model, [1, 2], [3, 4])
     assert evaluator.ids == ["1", "2", "3", "4"]
     evaluator.ids.clear()
-    evaluate_torch_model(model, evaluator, [5, 6], loader, batch_to_inputs=project, device="cpu")
+    evaluate_torch_model(model, evaluator, [5, 6], loader, device="cpu")
     assert evaluator.ids == ["5", "6"]
-    predictions = predict([7, 8], loader, model, lambda batch, output: batch.ids, batch_to_inputs=project, device="cpu")
+    predictions = predict([7, 8], loader, model, lambda batch, output: batch.ids, device="cpu")
     assert list(predictions) == ["7", "8"]
+
+    # An explicit conversion replaces the default, receiving the original batch.
+    def override(batch: AutoBatch) -> Inputs:
+        assert batch.ids == ["9", "10"]
+        return Inputs(batch.values * 0)
+
+    losses = predict(
+        [9, 10], loader, model, lambda batch, output: [output["loss"].item()], batch_to_inputs=override, device="cpu"
+    )
+    assert list(losses) == [model.bias.square().item()]
 
 
 def test_device_transfer_does_not_mutate_shared_batch() -> None:
@@ -107,6 +125,9 @@ if TYPE_CHECKING:
         id: ml.MetadataTransform[Any, str]
         note: ml.Extra[ml.MetadataTransform[Any, str]] = ml.Extra.default()
 
+        def model_inputs(self: "Samples[AsBatch]") -> Inputs:
+            return Inputs(torch.arange(len(self)))
+
     def check_metadata(dm: Samples) -> None:
         instance = dm.instance({"id": "a"})
         assert_type(instance, Samples[AsInstance])
@@ -116,6 +137,26 @@ if TYPE_CHECKING:
         assert_type(batch, Samples[AsBatch])
         assert_type(batch.id, Sequence[str])
         assert_type(batch.note, Sequence[str] | None)
+        assert_type(batch.model_inputs(), Inputs)
+        instance.model_inputs()  # pyright: ignore[reportAttributeAccessIssue]
+
+    def check_default(
+        loader: ml.DataLoader[dict[str, str], Samples[AsBatch]],
+        static_loader: ml.DataLoader[int, AutoBatch],
+        flax_model: fl.BaseFlaxModel[Inputs, int],
+        full_batch_model: fl.BaseFlaxModel[Samples[AsBatch], int],
+        torch_model: Model,
+    ) -> None:
+        trainer = fl.FlaxTrainer(train_dataloader=loader)
+        assert_type(trainer, fl.FlaxTrainer[dict[str, str], Samples[AsBatch], Inputs, Any, None])
+        trainer.train(flax_model, [])
+        trainer.train(full_batch_model, [])  # pyright: ignore[reportArgumentType]
+        full_batch = fl.FlaxTrainer(train_dataloader=loader, batch_to_inputs=lambda batch: batch)
+        full_batch.train(full_batch_model, [])
+        torch_trainer = ft.TorchTrainer(train_dataloader=static_loader)
+        assert_type(torch_trainer, ft.TorchTrainer[int, AutoBatch, Inputs, Any, None])
+        torch_trainer.train(torch_model, [1])
+        evaluate_torch_model(torch_model, Evaluator(), [1], static_loader)
 
     # CI checks these with Pyright. An expected error disappearing also fails the test.
     def check_types(

@@ -27,6 +27,5 @@ class TextClassificationDataModule(
     id: ml.Extra[ml.MetadataTransform[Any, str]] = ml.Extra.default()
     label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()
 
-    @staticmethod
-    def model_inputs(batch: "TextClassificationDataModule[mlt.AsBatch]") -> TextClassifierInput:
-        return TextClassifierInput(batch.text, batch.label)
+    def model_inputs(self: "TextClassificationDataModule[mlt.AsBatch]") -> TextClassifierInput:
+        return TextClassifierInput(self.text, self.label)

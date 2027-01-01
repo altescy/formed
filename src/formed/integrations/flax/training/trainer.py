@@ -53,7 +53,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 
 from formed.common.ctxutils import cleanup_stack, closing
 from formed.common.rich import STDERR_CONSOLE
-from formed.integrations._model_inputs import identity
+from formed.integrations._model_inputs import default_model_inputs
 from formed.workflow import Metrics, use_reporter, use_step_logger
 
 from ..distributors import BaseDistributor, SingleDeviceDistributor
@@ -92,8 +92,8 @@ class FlaxTrainer(
     Args:
         train_dataloader: Data loader for training dataset.
         val_dataloader: Optional data loader for validation dataset.
-        batch_to_inputs: Select model inputs from a batch before device transfer.
-            By default the entire batch is used.
+        batch_to_inputs: Optional conversion that overrides `batch.model_inputs()`.
+            If neither is defined, the model receives the complete batch.
         engine: Training engine (defaults to DefaultFlaxTrainingEngine).
         callbacks: Sequence of training callbacks.
         distributor: Device distributor (defaults to SingleDeviceDistributor).
@@ -124,7 +124,7 @@ class FlaxTrainer(
         *,
         train_dataloader: IDataLoader[ItemT, BatchT],
         val_dataloader: IDataLoader[ItemT, BatchT] | None = None,
-        batch_to_inputs: Callable[[BatchT], ModelInputT] = identity,
+        batch_to_inputs: Callable[[BatchT], ModelInputT] = default_model_inputs,
         engine: FlaxTrainingEngine[ModelInputT, ModelOutputT, ModelParamsT] | None = None,
         callbacks: Sequence[FlaxTrainingCallback[BatchT, ModelOutputT]] = (),
         distributor: BaseDistributor | None = None,

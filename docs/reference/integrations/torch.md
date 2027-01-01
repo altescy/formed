@@ -29,8 +29,9 @@
 
 ## Model inputs
 
-`TorchTrainer`, `torch::evaluate` and `torch::predict` accept the same
-[`batch_to_inputs` function](../../guides/integrations/ml.md#batch-metadata-and-model-inputs).
+`TorchTrainer`, `torch::evaluate` and `torch::predict` automatically use
+[`batch.model_inputs()`](../../guides/integrations/ml.md#batch-metadata-and-model-inputs)
+when defined. An explicit `batch_to_inputs` overrides the method.
 Only the selected inputs are moved to the model's device. The evaluator or
 prediction postprocessor receives the original batch and model output.
 If a metric combines tensors from both, align their devices in the metric.
