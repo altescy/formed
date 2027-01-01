@@ -1,6 +1,8 @@
 """Tests for machine learning metrics."""
 # pyright: reportArgumentType=false
 
+from typing import assert_type
+
 import pytest
 
 from formed.integrations.ml.metrics import (
@@ -158,6 +160,13 @@ class TestBinaryAccuracy:
         metric.update(inputs)
         result = metric.compute()
         assert result == {"accuracy": expected}
+
+    def test_input_preserves_label_type(self) -> None:
+        metric = BinaryAccuracy[bool]()
+        inputs = metric.Input(predictions=[True, False], targets=[False, False])
+        assert_type(inputs, BinaryClassificationInput[bool])
+        metric.update(inputs)
+        assert metric.compute() == {"accuracy": 0.5}
 
     def test_multiple_batches(self) -> None:
         """Test with multiple batches."""

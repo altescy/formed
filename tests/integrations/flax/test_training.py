@@ -54,8 +54,8 @@ class RegressionDataModule(
     DataModule[
         DataModuleModeT,
         RegressionExample,
-        "RegressionDataModule[AsInstance, RegressionExample]",
-        "RegressionDataModule[AsBatch, RegressionExample]",
+        "RegressionDataModule[AsInstance]",
+        "RegressionDataModule[AsBatch]",
     ],
     Generic[DataModuleModeT],
 ):
@@ -268,8 +268,8 @@ class TextClassificationDataModule(
     DataModule[
         DataModuleModeT,
         TextClassificationExample,
-        "TextClassificationDataModule[AsInstance, TextClassificationExample]",
-        "TextClassificationDataModule[AsBatch, TextClassificationExample]",
+        "TextClassificationDataModule[AsInstance]",
+        "TextClassificationDataModule[AsBatch]",
     ],
     Generic[DataModuleModeT],
 ):
@@ -430,6 +430,7 @@ class TestTrainingWithTextClassifier:
         )
 
         with use_rngs(42):
+            assert datamodule.label is not None
             model = self.TextClassifier(
                 num_classes=datamodule.label.num_labels,
                 embedder=AnalyzedTextEmbedder(

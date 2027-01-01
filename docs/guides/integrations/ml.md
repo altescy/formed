@@ -153,12 +153,73 @@ The ML integration provides special field descriptors for common patterns:
 
 - **`Extra`**: Marks fields that may be absent in some contexts (e.g., labels during inference)
   - Use `Extra[SomeTransform]` to declare optional fields
-  - Fields marked with `Extra` can be omitted from input data without errors
+  - The converter exposes the configured transform or `None`.
+  - Within a batch each extra field must be present for every item or absent for every item.
+    If all values are missing the batch field is `None`. Mixed presence raises a
+    `ValueError` identifying the field. Group examples by label availability
+    when training on a mix of labeled and unlabeled data.
   - Example: `label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()`
 
-- **`Param`**: Marks fields that should not be transformed (passed through as-is)
-  - Use `Param` for metadata or configuration that doesn't need transformation
-  - These fields bypass the transformation pipeline
+- **`Param[T]`** holds configuration or a dependency used by the converter.
+  Its type is `T` on the converter. On instances and batches,
+  both its type and value are `None`. Changes to a parameter do not become
+  part of the JIT cache key through the input data.
+  - Declare a default with `scale: ml.Param[int] = ml.Param.default(2)`.
+    For a fresh value per converter, use
+    `dataclasses.field(default_factory=ml.Param.default_factory(factory))`.
+  - A transform passed as a parameter is a dependency. To apply it to each
+    example and include it in training, declare the transform directly or
+    wrap an optional transform in `Extra`.
+  - Use `MetadataTransform` for per-example values such as IDs.
+
+For example, `Tokenizer.analyzer` is a parameter. Pass the analyzer directly
+to the constructor. The converter also uses it to reconstruct text from a batch.
+
+```python
+tokenizer = ml.Tokenizer(analyzer=ml.CharacterTextAnalyzer())
+with tokenizer.train():
+    instance = tokenizer.instance("abc")
+batch = tokenizer.batch([instance])
+
+assert instance.analyzer is batch.analyzer is None
+assert tokenizer.reconstruct(batch) == ["abc"]
+```
+
+### Shared transforms and type inference
+
+A transform declared with `typing.ClassVar` or assigned without a type
+annotation stays on the class. All instances share it, and the data module
+excludes it from batching.
+
+For example, given `config: ClassVar[ml.ScalarTransform] = ml.ScalarTransform()`,
+Pyright still uses the transform's mode-specific `__get__` overloads.
+It infers `float` for `instance.config` and `numpy.ndarray` for `batch.config`.
+Both expressions return the shared `ScalarTransform` at runtime.
+
+If you need to share a transform, keep it in a module-level variable.
+To preserve access through `batch.config`, expose it as a typed property
+on the data module.
+
+```python
+from formed.integrations import ml
+
+_SHARED = ml.ScalarTransform()
+
+
+class Samples(
+    ml.DataModule[
+        ml.DataModuleModeT,
+        dict[str, float],
+        "Samples[ml.AsInstance]",
+        "Samples[ml.AsBatch]",
+    ]
+):
+    value: ml.ScalarTransform = ml.ScalarTransform()
+
+    @property
+    def config(self) -> ml.ScalarTransform:
+        return _SHARED
+```
 
 ## Metrics
 

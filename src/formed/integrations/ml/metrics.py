@@ -74,7 +74,7 @@ import dataclasses
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from typing import Any, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from colt import Registrable
 from typing_extensions import Self
@@ -345,7 +345,9 @@ class BinaryClassificationMetric(BaseMetric[BinaryClassificationInput[BinaryLabe
 
     """
 
-    Input: type[BinaryClassificationInput[BinaryLabelT]] = BinaryClassificationInput
+    Input: type[BinaryClassificationInput[BinaryLabelT]]
+    if not TYPE_CHECKING:
+        Input = BinaryClassificationInput
 
 
 @BaseMetric.register("binary_accuracy")
