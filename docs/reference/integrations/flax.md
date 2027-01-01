@@ -51,7 +51,9 @@ Finish fitting before tracing. JAX treats the converter as static by
 identity, so changes to it in place do not trigger recompilation.
 
 After slicing or sharding a batch, `len(batch)` uses the leading dimension
-of its current arrays. Inconsistent dimensions raise a `ValueError`.
+of its current arrays. Nested modules without arrays inherit the enclosing
+batch size. A top-level batch without arrays retains its original size.
+Inconsistent dimensions raise a `ValueError`.
 Static metadata stays on the original batch and is never sliced by JAX.
 Select model inputs before sharding to keep IDs with the evaluator.
 

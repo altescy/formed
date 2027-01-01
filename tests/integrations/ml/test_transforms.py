@@ -436,6 +436,30 @@ def test_jax_preserves_datamodule_modes_and_metadata() -> None:
     assert result.note is None
 
 
+def test_jax_nested_metadata_inherits_sliced_batch_size() -> None:
+    jax = pytest.importorskip("jax")
+
+    class Info(DataModule):
+        id: MetadataTransform
+
+    class Group(DataModule):
+        info: Info
+
+    class Dataset(DataModule):
+        value: ScalarTransform
+        group: Group
+
+    dm = Dataset(value=ScalarTransform(), group=Group(info=Info(id=MetadataTransform())))
+    batch = dm.batch([{"value": i, "group": {"info": {"id": str(i)}}} for i in range(6)])
+    inputs = dm.model_inputs(batch)
+    for n in (2, 0):
+        sliced = jax.tree_util.tree_map(lambda x: x[:n], inputs)
+        assert len(sliced) == len(sliced.group) == len(sliced.group.info) == n
+    assert len(inputs.group.info) == len(batch.group.info) == 6
+    assert inputs.group.info.id is None
+    assert batch.group.info.id == [str(i) for i in range(6)]
+
+
 def test_jax_keeps_explicit_static_values() -> None:
     jax = pytest.importorskip("jax")
 

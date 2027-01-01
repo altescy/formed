@@ -41,6 +41,7 @@ import dataclasses
 import typing
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
+from copy import copy
 from functools import cache, partial
 from logging import getLogger
 from os import PathLike
@@ -133,6 +134,17 @@ class _ConverterRef:
         return isinstance(other, _ConverterRef) and self.converter is other.converter
 
 
+def _resize_metadata_batch(batch: "DataModule[Any]", size: int | None) -> "DataModule[Any]":
+    """Propagate the enclosing batch size through a subtree without array leaves."""
+    resized = copy(batch)
+    resized._batch_size = size
+    for field in dataclasses.fields(batch):
+        value = getattr(batch, field.name)
+        if isinstance(value, DataModule) and value.__mode__ == batch.__mode__:
+            setattr(resized, field.name, _resize_metadata_batch(value, size))
+    return resized
+
+
 def register_dataclass(cls: _TypeT) -> _TypeT:
     """Register a dataclass with JAX pytree if JAX is available.
 
@@ -200,11 +212,20 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
                 data = dict(zip(names, children, strict=True))
                 if mode in (DataModuleMode.AS_BATCH, DataModuleMode.AS_MODEL_INPUT):
                     # A slice or a mapped device can change the leading dimension.
-                    # Metadata-only batches have no array from which to infer it.
                     shapes = [x.shape for x in jax.tree_util.tree_leaves(data) if hasattr(x, "shape")]
                     if shapes:
                         sizes = {shape[0] for shape in shapes if shape}
                         size = sizes.pop() if len(sizes) == 1 else None
+                        # A nested batch containing only metadata has no local
+                        # shape, so its own unflatten retained the pre-slice size.
+                        for name, child in data.items():
+                            if (
+                                isinstance(child, DataModule)
+                                and child.__mode__ == mode
+                                and child._batch_size != size
+                                and not any(hasattr(x, "shape") for x in jax.tree_util.tree_leaves(child))
+                            ):
+                                data[name] = _resize_metadata_batch(child, size)
                 obj = cls(**data, **static)
                 obj.__mode__ = mode
                 obj._batch_size = size

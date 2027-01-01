@@ -212,6 +212,23 @@ def test_parallel_trainer_preserves_example_order_and_local_batch_size() -> None
     assert seen == [0, 1, 2, 3]
 
 
+@pytest.mark.skipif(jax.local_device_count() < 2, reason="Requires two local JAX devices")
+def test_parallel_nested_metadata_uses_local_batch_size() -> None:
+    class Info(DataModule):
+        id: MetadataTransform
+
+    class Dataset(DataModule):
+        value: ScalarTransform
+        info: Info
+
+    dm = Dataset(value=ScalarTransform(), info=Info(id=MetadataTransform()))
+    inputs = dm.model_inputs(dm.batch([{"value": i, "info": {"id": str(i)}} for i in range(6)]))
+    distributor = DataParallelDistributor(num_devices=2)
+    sizes = distributor.map(lambda x: (len(x), len(x.info)))(distributor.shard(inputs))
+    numpy.testing.assert_array_equal(sizes, [[3, 3], [3, 3]])
+    assert len(inputs.info) == 6
+
+
 def test_model_inputs_exclude_ids_before_jit() -> None:
     class Batch(DataModule[DataModuleModeT, dict, "Batch[AsInstance]", "Batch[AsBatch]", "Batch[AsModelInput]"]):
         id: MetadataTransform[dict, str]
