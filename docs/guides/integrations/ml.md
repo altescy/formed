@@ -185,6 +185,42 @@ assert instance.analyzer is batch.analyzer is None
 assert tokenizer.reconstruct(batch) == ["abc"]
 ```
 
+### Shared transforms and type inference
+
+A transform declared with `typing.ClassVar` or assigned without a type
+annotation stays on the class. All instances share it, and the data module
+excludes it from batching.
+
+For example, given `config: ClassVar[ml.ScalarTransform] = ml.ScalarTransform()`,
+Pyright still uses the transform's mode-specific `__get__` overloads.
+It infers `float` for `instance.config` and `numpy.ndarray` for `batch.config`.
+Both expressions return the shared `ScalarTransform` at runtime.
+
+If you need to share a transform, keep it in a module-level variable.
+To preserve access through `batch.config`, expose it as a typed property
+on the data module.
+
+```python
+from formed.integrations import ml
+
+_SHARED = ml.ScalarTransform()
+
+
+class Samples(
+    ml.DataModule[
+        ml.DataModuleModeT,
+        dict[str, float],
+        "Samples[ml.AsInstance]",
+        "Samples[ml.AsBatch]",
+    ]
+):
+    value: ml.ScalarTransform = ml.ScalarTransform()
+
+    @property
+    def config(self) -> ml.ScalarTransform:
+        return _SHARED
+```
+
 ## Metrics
 
 ### Overview
