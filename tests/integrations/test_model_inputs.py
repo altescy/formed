@@ -202,6 +202,7 @@ if TYPE_CHECKING:
         general: ml.Param[ml.BaseTransform[dict, str, str, Sequence[str]]]
 
     def check_custom_transform(dm: Custom, batch: Custom[AsBatch]) -> None:
+        Custom(words=dm.words, param=None, general=dm.general)  # pyright: ignore[reportArgumentType]
         assert_type(dm.words, Collect[str])
         assert_type(dm.optional, Collect[int] | None)
         assert_type(batch.words, Sequence[str])
@@ -215,6 +216,15 @@ if TYPE_CHECKING:
         assert_type(inputs.general, Sequence[str] | ml.DataModule[AsModelInput] | None)
         inputs.optional[0]  # pyright: ignore[reportOptionalSubscript]
         dm.words = ml.MetadataTransform()  # pyright: ignore[reportAttributeAccessIssue]
+
+    class Mixed(ml.DataModule[DataModuleModeT, dict, "Mixed[AsInstance]", "Mixed[AsBatch]", "Mixed[AsModelInput]"]):
+        tag: ml.Param[ml.MetadataTransform[dict, str] | ml.ScalarTransform]
+        item: ml.Extra[Fields | ml.ScalarTransform] = ml.Extra.default()
+
+    def check_union(inputs: Mixed[AsModelInput]) -> None:
+        inputs.tag[0]  # pyright: ignore[reportOptionalSubscript]
+        if isinstance(inputs.item, Fields):
+            inputs.item.tag[0]  # pyright: ignore[reportOptionalSubscript]
 
     class Container(
         ml.DataModule[DataModuleModeT, dict, "Container[AsInstance]", "Container[AsBatch]", "Container[AsModelInput]"]

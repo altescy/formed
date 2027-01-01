@@ -41,7 +41,7 @@ import dataclasses
 import typing
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from functools import partial
+from functools import cache, partial
 from logging import getLogger
 from os import PathLike
 from pathlib import Path
@@ -86,24 +86,23 @@ _BaseTransformT_co = TypeVar("_BaseTransformT_co", bound="BaseTransform", covari
 _DATACLASS_REGISTRY: Final = set[type]()
 
 
-def _is_param_field(annotation: Any) -> bool:
-    if annotation is Param:
-        return True
-    origin = typing.get_origin(annotation)
-    args = typing.get_args(annotation)
-    if origin in (Union, UnionType) and args:
-        return any(_is_param_field(arg) for arg in args)
-    return False
+@cache
+def _field_types(cls: type) -> dict[str, Any]:
+    fields = {field.name: field.type for field in dataclasses.fields(cls)}
+    if any(isinstance(annotation, str) for annotation in fields.values()):
+        # Local transform classes may no longer be in scope when hints are resolved.
+        with suppress(NameError):
+            fields.update(typing.get_type_hints(cls))
+    return fields
 
 
-def _is_extra_field(annotation: Any) -> bool:
-    if annotation is Extra:
-        return True
-    origin = typing.get_origin(annotation)
-    args = typing.get_args(annotation)
-    if origin in (Union, UnionType) and args:
-        return any(_is_extra_field(arg) for arg in args)
-    return False
+def _has_marker(annotation: Any, marker: type) -> bool:
+    if isinstance(annotation, str):
+        # Even when Extra[LocalTransform] cannot be resolved, the outer marker is known.
+        return annotation.strip("'\"").partition("[")[0].split(".")[-1] == marker.__name__
+    if typing.get_origin(annotation) in (Union, UnionType):
+        return marker in typing.get_args(annotation)
+    return annotation is marker
 
 
 def _find_dataclass_field(annotation: Any) -> type | None:
@@ -172,7 +171,7 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
     with suppress(ImportError):
         import jax
 
-        fields = [field for field in dataclasses.fields(cls) if field.init or _is_param_field(field.type)]
+        fields = [field for field in dataclasses.fields(cls) if field.init]
         if getattr(cls, "__is_datamodule__", False):
             for field in fields:
                 field_class = _find_dataclass_field(field.type)
@@ -233,16 +232,23 @@ def register_dataclass(cls: _TypeT) -> _TypeT:
     return cls
 
 
-class _AcceptsBaseTransform(Protocol[_T_co]):
+class _AcceptsBaseTransform(Protocol):
     """Identify descriptors declared with the general BaseTransform interface.
 
-    In converter mode, __set__ uses Self (or the wrapped transform type for
-    Extra and Param). A concrete transform therefore rejects an arbitrary
-    BaseTransform. Reading in batch mode captures the declared batch type.
+    In converter mode, __set__ uses Self. A concrete transform therefore
+    rejects an arbitrary BaseTransform.
     """
 
     def __set__(self, instance: "DataModule[AsConverter]", value: "BaseTransform") -> None: ...
-    def __get__(self, instance: "DataModule[AsBatch]", owner: type["DataModule[AsBatch]"]) -> _T_co: ...
+
+
+_Mode = TypeVar("_Mode", bound=DataModuleMode, contravariant=True)
+
+
+class _Field(Protocol[_Mode, _T_co]):
+    """Read a descriptor in one mode, including each member of a union."""
+
+    def __get__(self, instance: "DataModule[_Mode]", owner: type["DataModule[_Mode]"]) -> _T_co: ...
 
 
 class Extra(Generic[_BaseTransformT_co]):
@@ -324,33 +330,14 @@ class Extra(Generic[_BaseTransformT_co]):
         value: _BaseTransformT | None,
     ) -> None: ...
 
+    # The converter exposes the optional transform. Read its model input
+    # type before adding None for an absent field.
     @overload
     def __get__(
-        self: "Extra[MetadataTransform]",
+        self: "_Field[AsConverter, _Field[AsModelInput, _T] | None]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
-    ) -> None: ...
-
-    @overload
-    def __get__(
-        self: "Extra[DataModule[Any, Any, Any, Any, _FieldInputT]]",
-        instance: "DataModule[AsModelInput]",
-        owner: type["DataModule[AsModelInput]"],
-    ) -> _FieldInputT | None: ...
-
-    @overload
-    def __get__(
-        self: "_AcceptsBaseTransform[BatchT | None]",
-        instance: "DataModule[AsModelInput]",
-        owner: type["DataModule[AsModelInput]"],
-    ) -> "BatchT | None | DataModule[AsModelInput]": ...
-
-    @overload
-    def __get__(
-        self: "Extra[BaseTransform[Any, Any, Any, BatchT]]",
-        instance: "DataModule[AsModelInput]",
-        owner: type["DataModule[AsModelInput]"],
-    ) -> BatchT | None: ...
+    ) -> _T | None: ...
 
     @overload
     def __get__(
@@ -383,10 +370,9 @@ class Extra(Generic[_BaseTransformT_co]):
 class Param(Generic[_T_co]):
     """Descriptor marker for non-transformed parameter fields in DataModule.
 
-    Param fields represent parameters that pass through unchanged during instance/batch
-    conversion. They are not transformed but remain accessible in all modes.
-    This is useful for hyperparameters, configuration values, or other metadata
-    that should be available but not processed.
+    Configuration values pass through unchanged in every mode and are static
+    for JAX. A parameter that is itself a transform follows the same mode
+    changes as a directly declared transform. Use Extra for optional transforms.
 
     Type Parameters:
         _T_co: The parameter type (covariant).
@@ -458,38 +444,17 @@ class Param(Generic[_T_co]):
         raise TypeError("Param is a marker class and cannot be instantiated directly")
 
     def __set__(
-        self: "Param[_BaseTransformT]",
+        self: "Param[_T]",
         instance: "DataModule",
-        value: _BaseTransformT | None,
+        value: "_T | Param[_T]",
     ) -> None: ...
 
     @overload
     def __get__(
-        self: "Param[MetadataTransform]",
+        self: "Param[_Field[AsModelInput, _T]]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
-    ) -> None: ...
-
-    @overload
-    def __get__(
-        self: "Param[DataModule[Any, Any, Any, Any, _FieldInputT]]",
-        instance: "DataModule[AsModelInput]",
-        owner: type["DataModule[AsModelInput]"],
-    ) -> _FieldInputT: ...
-
-    @overload
-    def __get__(
-        self: "_AcceptsBaseTransform[BatchT]",
-        instance: "DataModule[AsModelInput]",
-        owner: type["DataModule[AsModelInput]"],
-    ) -> "BatchT | None | DataModule[AsModelInput]": ...
-
-    @overload
-    def __get__(
-        self: "Param[BaseTransform[Any, Any, Any, BatchT]]",
-        instance: "DataModule[AsModelInput]",
-        owner: type["DataModule[AsModelInput]"],
-    ) -> BatchT: ...
+    ) -> _T: ...
 
     @overload
     def __get__(
@@ -508,8 +473,8 @@ class Param(Generic[_T_co]):
     @overload
     def __get__(
         self,
-        instance: "DataModule[AsConverter]",
-        owner: type["DataModule[AsConverter]"],
+        instance: "DataModule[Any]",
+        owner: type["DataModule[Any]"],
     ) -> _T_co: ...
 
     def __get__(
@@ -679,7 +644,7 @@ class BaseTransform(
 
     @overload
     def __get__(
-        self: "_AcceptsBaseTransform[BatchT_co]",
+        self: "_AcceptsBaseTransform",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> "BatchT_co | None | DataModule[AsModelInput]": ...
@@ -849,14 +814,6 @@ _ModelInputT = TypeVar("_ModelInputT", bound="DataModule[AsModelInput]", default
 _DataModuleModeT_co = TypeVar("_DataModuleModeT_co", bound=DataModuleMode, covariant=True)
 
 
-@register_dataclass
-@dataclasses.dataclass
-class _Unavailable: ...
-
-
-_UNAVAILABLE = _Unavailable()
-
-
 class DataModule(
     BaseTransform[_T, _T, _InstanceT, _BatchT],
     Generic[_DataModuleModeT_co, _T, _InstanceT, _BatchT, _ModelInputT],
@@ -926,8 +883,6 @@ class DataModule(
     """
 
     __is_datamodule__: ClassVar[Literal[True]] = True
-    __param_fields__: ClassVar[Mapping[str, dataclasses.Field] | None] = None
-    __extra_fields__: ClassVar[Mapping[str, dataclasses.Field] | None] = None
 
     _static_fields: tuple[str, ...] = dataclasses.field(default=(), init=False, repr=False, compare=False)
     _batch_size: int | None = dataclasses.field(
@@ -938,30 +893,31 @@ class DataModule(
     )
 
     @classmethod
+    @cache
     def __get_param_fields__(cls) -> Mapping[str, dataclasses.Field]:
-        if cls.__param_fields__ is None:
-            cls.__param_fields__ = {
-                field.name: field for field in dataclasses.fields(cls) if _is_param_field(field.type)
-            }
-        return cls.__param_fields__
+        types = _field_types(cls)
+        return {f.name: f for f in dataclasses.fields(cls) if _has_marker(types[f.name], Param)}
 
     @classmethod
+    @cache
     def __get_extra_fields__(cls) -> Mapping[str, dataclasses.Field]:
-        if cls.__extra_fields__ is None:
-            cls.__extra_fields__ = {
-                field.name: field for field in dataclasses.fields(cls) if _is_extra_field(field.type)
-            }
-        return cls.__extra_fields__
+        types = _field_types(cls)
+        return {f.name: f for f in dataclasses.fields(cls) if _has_marker(types[f.name], Extra)}
 
     def __post_init__(self) -> None:
         if self.__mode__ not in (None, DataModuleMode.AS_CONVERTER):
             return
+        params = self.__get_param_fields__()
         static_fields: list[str] = []
         for field in dataclasses.fields(self):
             value = getattr(self, field.name)
             if isinstance(value, BaseTransform):
                 value.__set_name__(self.__class__, field.name)
-            if field.init and (field.metadata.get(JAX_STATIC_FIELD) or getattr(type(value), "__is_static__", False)):
+            if field.init and (
+                field.metadata.get(JAX_STATIC_FIELD)
+                or getattr(type(value), "__is_static__", False)
+                or (field.name in params and not isinstance(value, BaseTransform))
+            ):
                 static_fields.append(field.name)
         self._static_fields = tuple(static_fields)
 
@@ -970,11 +926,21 @@ class DataModule(
         assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
             "Field transforms are only available in converter mode"
         )
-        return {
-            field.name: getattr(self, field.name)
-            for field in dataclasses.fields(self)
-            if isinstance(getattr(self, field.name), BaseTransform)
-        }
+        transforms = {}
+        for field in dataclasses.fields(self):
+            value = getattr(self, field.name)
+            if isinstance(value, BaseTransform):
+                transforms[field.name] = value
+            elif value is None and field.name in self.__get_param_fields__():
+                args = typing.get_args(_field_types(type(self))[field.name])
+                if type(None) not in args and any(
+                    isinstance(origin := typing.get_origin(arg) or arg, type) and issubclass(origin, BaseTransform)
+                    for arg in args
+                ):
+                    raise TypeError(
+                        f"Missing transform for parameter {field.name!r}. Use Extra for optional transforms."
+                    )
+        return transforms
 
     @contextmanager
     def train(self) -> Iterator[None]:
@@ -1035,13 +1001,6 @@ class DataModule(
         fields = {}
         for name, transform in self.__field_transforms__.items():
             fields[name] = transform(obj)
-        for name, field in self.__class__.__get_param_fields__().items():
-            if (
-                name not in fields
-                and field.default is not dataclasses.MISSING
-                and field.default_factory is dataclasses.MISSING
-            ):
-                fields[name] = _UNAVAILABLE
 
         instance = cast(_InstanceT, dataclasses.replace(self, **fields))
         setattr(instance, "_static_fields", self._static_fields)
@@ -1100,9 +1059,6 @@ class DataModule(
                         "Provide it for every instance or omit it for the entire batch."
                     )
             fields[name] = transform.batch(values)
-        for name in self.__class__.__get_param_fields__().keys():
-            if name not in fields:
-                fields[name] = _UNAVAILABLE
 
         batch = cast(_BatchT, dataclasses.replace(self, **fields))
         setattr(batch, "_static_fields", self._static_fields)

@@ -180,9 +180,13 @@ The ML integration provides special field descriptors for common patterns:
     when training on a mix of labeled and unlabeled data.
   - Example: `label: ml.Extra[ml.LabelIndexer] = ml.Extra.default()`
 
-- **`Param`**: Marks fields that should not be transformed (passed through as-is)
-  - Use `Param` for metadata or configuration that doesn't need transformation
-  - These fields bypass the transformation pipeline
+- **`Param`** holds configuration shared by all examples.
+  - A value such as `scale: ml.Param[int] = ml.Param.default(2)` stays available
+    in every mode. JAX treats the configuration as static, so keep it stable
+    while using a compiled function.
+  - A transform supplied as a parameter follows the same mode changes as a
+    directly declared transform. Use `Extra` for an optional transform.
+  - Use `MetadataTransform` for per-example values such as IDs.
 
 ### Batch metadata and model inputs
 
