@@ -30,6 +30,7 @@ local evaluator = {
         type: 'textclf::text_classification',
         id: {},
         text: {
+          type: 'tokenizer',
           surfaces: {},
         },
         label: {},
