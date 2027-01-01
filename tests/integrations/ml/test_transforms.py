@@ -209,6 +209,28 @@ def test_params_keep_configuration_values_in_all_modes() -> None:
         Sample(value=None).batch([{}])  # pyright: ignore[reportArgumentType]
 
 
+def test_params_can_mix_transforms_and_configuration() -> None:
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
+        value: Param[ScalarTransform | None]
+        source: Param[MetadataTransform[dict, str] | int]
+
+    dm = Sample(value=ScalarTransform(), source=MetadataTransform())
+    instance = dm.instance({"value": 1, "source": "train"})
+    batch = dm.batch([instance])
+    inputs = dm.model_inputs(batch)
+    assert_type(instance.value, float | None)
+    assert_type(instance.source, str | int)
+    assert_type(batch.value, numpy.ndarray | None)
+    assert_type(batch.source, Sequence[str] | int)
+    assert_type(inputs.value, numpy.ndarray | None)
+    assert_type(inputs.source, int | None)
+    assert inputs.value is batch.value and inputs.source is None
+
+    config = Sample(value=None, source=42)
+    inputs = config.model_inputs(config.batch([{}]))
+    assert inputs.value is None and inputs.source == 42
+
+
 def test_deferred_annotations_and_inherited_markers() -> None:
     class Parent(DataModule):
         value: ScalarTransform

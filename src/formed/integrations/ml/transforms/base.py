@@ -47,7 +47,7 @@ from logging import getLogger
 from os import PathLike
 from pathlib import Path
 from types import UnionType
-from typing import Any, ClassVar, Final, Generic, Literal, Optional, Protocol, Self, Union, cast, overload
+from typing import Any, ClassVar, Final, Generic, Literal, Never, Optional, Protocol, Self, Union, cast, overload
 
 import cloudpickle
 from colt import Registrable
@@ -388,6 +388,11 @@ class Extra(Generic[_BaseTransformT_co]):
     ) -> _BaseTransformT_co | Any: ...
 
 
+# An absent union branch contributes no type to the result.
+_ProjectedT = TypeVar("_ProjectedT", default=Never)
+_ConfigT = TypeVar("_ConfigT", default=Never)
+
+
 class Param(Generic[_T_co]):
     """Descriptor marker for non-transformed parameter fields in DataModule.
 
@@ -491,11 +496,55 @@ class Param(Generic[_T_co]):
         owner: type["DataModule[AsInstance]"],
     ) -> InstanceT: ...
 
+    # Match optional transforms before arbitrary unions: otherwise Pyright
+    # can bind the entire optional type to the configuration type variable.
+    @overload
+    def __get__(
+        self: "Param[_Field[AsModelInput, _ProjectedT] | None]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> _ProjectedT | None: ...
+
+    @overload
+    def __get__(
+        self: "Param[_Field[AsBatch, _ProjectedT] | None]",
+        instance: "DataModule[AsBatch]",
+        owner: type["DataModule[AsBatch]"],
+    ) -> _ProjectedT | None: ...
+
+    @overload
+    def __get__(
+        self: "Param[_Field[AsInstance, _ProjectedT] | None]",
+        instance: "DataModule[AsInstance]",
+        owner: type["DataModule[AsInstance]"],
+    ) -> _ProjectedT | None: ...
+
+    @overload
+    def __get__(
+        self: "Param[_Field[AsModelInput, _ProjectedT] | _ConfigT]",
+        instance: "DataModule[AsModelInput]",
+        owner: type["DataModule[AsModelInput]"],
+    ) -> _ProjectedT | _ConfigT: ...
+
+    @overload
+    def __get__(
+        self: "Param[_Field[AsBatch, _ProjectedT] | _ConfigT]",
+        instance: "DataModule[AsBatch]",
+        owner: type["DataModule[AsBatch]"],
+    ) -> _ProjectedT | _ConfigT: ...
+
+    @overload
+    def __get__(
+        self: "Param[_Field[AsInstance, _ProjectedT] | _ConfigT]",
+        instance: "DataModule[AsInstance]",
+        owner: type["DataModule[AsInstance]"],
+    ) -> _ProjectedT | _ConfigT: ...
+
     @overload
     def __get__(
         self,
-        instance: "DataModule[Any]",
-        owner: type["DataModule[Any]"],
+        instance: "DataModule[AsConverter]",
+        owner: type["DataModule[AsConverter]"],
     ) -> _T_co: ...
 
     def __get__(
