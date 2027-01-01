@@ -57,8 +57,17 @@ AsInstance: TypeAlias = Literal[DataModuleMode.AS_INSTANCE]
 AsConverter: TypeAlias = Literal[DataModuleMode.AS_CONVERTER]
 AsModelInput: TypeAlias = Literal[DataModuleMode.AS_MODEL_INPUT]
 
+# Keep the converter default and the shared batch/model-input view precise
+# when Pyright would otherwise widen the mode to the whole enum.
 DataModuleModeT = TypeVar(
-    "DataModuleModeT", bound=AsConverter | AsInstance | AsBatch | AsModelInput, default="AsConverter"
+    "DataModuleModeT",
+    AsConverter,
+    AsInstance,
+    AsBatch,
+    AsModelInput,
+    AsBatch | AsModelInput,
+    DataModuleMode,
+    default="AsConverter",
 )
 
 

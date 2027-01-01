@@ -1,6 +1,6 @@
 """Contract tests for the boundary between full batches and model inputs."""
 
-# pyright: reportUnnecessaryTypeIgnoreComment=error
+# pyright: reportUnnecessaryTypeIgnoreComment=error, reportUnreachable=error
 
 from collections import Counter
 from collections.abc import Sequence
@@ -239,18 +239,25 @@ if TYPE_CHECKING:
         inputs.optional[0]  # pyright: ignore[reportOptionalSubscript]
         dm.words = ml.MetadataTransform()  # pyright: ignore[reportAttributeAccessIssue]
 
+    class CustomMetadata(ml.MetadataTransform[dict, str]):
+        pass
+
     class Mixed(ml.DataModule[DataModuleModeT, dict, "Mixed[AsInstance]", "Mixed[AsBatch]", "Mixed[AsModelInput]"]):
         tag: ml.MetadataTransform[dict, str] | ml.ScalarTransform
+        custom: CustomMetadata | ml.ScalarTransform
         item: ml.Extra[Fields | ml.ScalarTransform] = ml.Extra.default()
 
     def check_union(inputs: Mixed[AsModelInput]) -> None:
         inputs.tag[0]  # pyright: ignore[reportOptionalSubscript]
-        tag = inputs.tag
-        if tag is None:
+        if inputs.tag is None:
+            assert_type(inputs.tag, None)
             assert_type(inputs, Mixed[AsModelInput])
             assert_type(inputs.item, Fields[AsModelInput] | numpy.ndarray | None)
         else:
-            assert_type(tag, numpy.ndarray)
+            assert_type(inputs.tag, numpy.ndarray)
+        if inputs.custom is None:
+            assert_type(inputs.custom, None)
+            assert_type(inputs, Mixed[AsModelInput])
         if isinstance(inputs.item, Fields):
             inputs.item.tag[0]  # pyright: ignore[reportOptionalSubscript]
 

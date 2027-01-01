@@ -636,7 +636,7 @@ class BaseTransform(
     # annotations. Other concrete transforms keep their batch type.
     @overload
     def __get__(
-        self: "MetadataTransform",
+        self: "MetadataTransform[_S, _T]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
     ) -> None: ...

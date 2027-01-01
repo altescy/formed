@@ -171,10 +171,9 @@ def test_model_inputs_project_each_transform_in_a_union() -> None:
     dm = Sample(source=MetadataTransform(), field=Item(id=MetadataTransform()))
     batch = dm.batch([{"source": "train", "field": {"id": "a"}}])
     inputs = dm.model_inputs(batch)
-    source = inputs.source
-    assert_type(source, numpy.ndarray | None)
+    assert_type(inputs.source, numpy.ndarray | None)
     assert_type(inputs.field, Item[AsModelInput] | numpy.ndarray | None)
-    assert source is None
+    assert inputs.source is None
     assert isinstance(inputs.field, Item)
     assert_type(inputs.field.id, None)
     assert inputs.field.id is None
