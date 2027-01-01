@@ -6,8 +6,7 @@ and batched processing with strong type guarantees.
 
 Key Components:
     - BaseTransform: Common interface for field transforms and nested data modules
-    - BaseFieldTransform: Fields whose batched values are passed to the model
-    - BaseMetadataTransform: Fields retained only in instances and full batches
+    - MetadataTransform: Fields retained only in instances and full batches
     - DataModule: Composable data transformation container
     - Extra: Descriptor for optional fields (e.g., labels in test data)
     - Param: Descriptor for non-transformed parameters
@@ -71,7 +70,9 @@ from ..types import (
 logger = getLogger(__name__)
 
 
-_ModelInputT_co = TypeVar("_ModelInputT_co", covariant=True, default=Any)
+# A forward reference keeps Python 3.13 from treating the default as
+# an extra free type variable when a subclass specializes the batch type.
+_ModelInputT_co = TypeVar("_ModelInputT_co", covariant=True, default="BatchT_co")
 _FieldInputT = TypeVar("_FieldInputT")
 _S = TypeVar("_S", default=Any)
 _T = TypeVar("_T", default=Any)
@@ -319,10 +320,10 @@ class Extra(Generic[_BaseTransformT_co]):
 
     @overload
     def __get__(
-        self: "Extra[BaseTransform]",
+        self: "Extra[BaseTransform[Any, Any, Any, BatchT]]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
-    ) -> object: ...
+    ) -> "BatchT | None | DataModule[AsModelInput]": ...
 
     @overload
     def __get__(
@@ -444,10 +445,10 @@ class Param(Generic[_T_co]):
 
     @overload
     def __get__(
-        self: "Param[BaseTransform]",
+        self: "Param[BaseTransform[Any, Any, Any, BatchT]]",
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
-    ) -> object: ...
+    ) -> "BatchT | None | DataModule[AsModelInput]": ...
 
     @overload
     def __get__(
@@ -521,7 +522,7 @@ class BaseTransform(
         batch: Collate a sequence of instances into a batched representation.
 
     Examples:
-        >>> class LowercaseTransform(BaseFieldTransform[dict, str, str, list[str]]):
+        >>> class LowercaseTransform(BaseTransform[dict, str, str, list[str]]):
         ...     def instance(self, text: str) -> str:
         ...         return text.lower()
         ...
@@ -619,8 +620,8 @@ class BaseTransform(
         self._field_name = name
         self._extra = name in owner.__get_extra_fields__()
 
-    # A field annotated only as BaseTransform may contain any transform family.
-    # Only a more specific declaration determines its model input type.
+    # A BaseTransform annotation alone permits a plain batch value, metadata
+    # or a nested data module. Preserve the exact type when it is known.
     @overload
     def __get__(
         self: "_Transform[Any, Any, Any, Any, _FieldInputT]",
@@ -633,7 +634,7 @@ class BaseTransform(
         self,
         instance: "DataModule[AsModelInput]",
         owner: type["DataModule[AsModelInput]"],
-    ) -> object: ...
+    ) -> "BatchT_co | None | DataModule[AsModelInput]": ...
 
     @overload
     def __get__(
@@ -787,20 +788,7 @@ class _Transform(
     BaseTransform[_S, _T, InstanceT_co, BatchT_co],
     Generic[_S, _T, InstanceT_co, BatchT_co, _ModelInputT_co],
 ):
-    """Bind the model input type for each transform family."""
-
-
-class BaseFieldTransform(_Transform[_S, _T, InstanceT_co, BatchT_co, BatchT_co]):
-    """Transform whose batched value and type are preserved in model inputs."""
-
-
-class BaseMetadataTransform(_Transform[_S, _T, InstanceT_co, BatchT_co, None]):
-    """Base class for fields that are always None in model inputs.
-
-    Implement `instance` and `batch` just as for `BaseTransform`. The four
-    type arguments describe the source, extracted value, instance and batch.
-    Evaluators receive the full batch, including these fields.
-    """
+    """Bind the model input type of built-in transforms without extending the public signature."""
 
 
 #
@@ -844,8 +832,8 @@ class DataModule(
         _ModelInputT: Model input mode type (self when mode=AsModelInput)
 
     Field Types:
-        - Regular fields: BaseFieldTransform subclasses and nested data modules
-        - Metadata fields: BaseMetadataTransform subclasses omitted from model inputs
+        - Regular fields: BaseTransform subclasses and nested data modules
+        - Metadata fields: MetadataTransform subclasses omitted from model inputs
         - Extra fields: Optional transforms (e.g., labels for test data)
         - Param fields: Non-transformed parameters that pass through unchanged
 
@@ -1100,6 +1088,8 @@ class DataModule(
         if type(self) is not type(batch) or batch.__mode__ != DataModuleMode.AS_BATCH:
             raise TypeError(f"Expected a batch of {type(self).__name__}")
 
+        from .basic import MetadataTransform
+
         transforms = self.__field_transforms__
         for name in self.__get_extra_fields__().keys() - transforms.keys():
             if getattr(batch, name) is not None:
@@ -1108,7 +1098,7 @@ class DataModule(
         updates: dict[str, Any] = {}
         for name, transform in transforms.items():
             value = getattr(batch, name)
-            if isinstance(transform, BaseMetadataTransform):
+            if isinstance(transform, MetadataTransform):
                 updates[name] = None
             elif isinstance(transform, DataModule) and value is not None:
                 updates[name] = transform.model_inputs(value)

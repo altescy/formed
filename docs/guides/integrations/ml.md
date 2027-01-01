@@ -15,8 +15,7 @@ The `formed.integrations.ml` module provides framework-agnostic machine learning
 The data transformation system provides a structured way to convert raw data into model-ready batches:
 
 - **BaseTransform** provides the shared interface for individual fields and entire data modules.
-- **BaseFieldTransform** keeps batched values such as label indices in model inputs.
-- **BaseMetadataTransform** keeps values such as example IDs in the full batch and sets them to `None` in model inputs.
+- **MetadataTransform** keeps values such as example IDs in the full batch and sets them to `None` in model inputs.
 - **DataModule** combines transforms and can itself be used as a transform at any nesting depth.
 - **Transformation pipeline**: Raw data → `instance()` → batchable instances → `batch()` → batches
 
@@ -80,9 +79,8 @@ Use `BaseTransform` for generic code that accepts any transform, including
 a `DataModule`. Its four type arguments describe the source object, the value
 extracted by the accessor, the instance value and the batch value.
 
-For a custom field, inherit from `BaseFieldTransform` to keep the batch value
-in model inputs or `BaseMetadataTransform` to omit it. Both take the same four
-type arguments. Implement the following methods on either class.
+Inherit from `BaseTransform` to implement a custom transform. The two
+methods also work independently of a data module.
 
 - **`instance(...)`**: Converts raw input data into a batchable instance
 - **`batch(...)`**: Converts a sequence of instances into a batch
@@ -104,11 +102,13 @@ apply `instance()` and `batch()` to the entire tokenizer. In model input mode,
 the nested field becomes a `Tokenizer[AsModelInput]` and its own fields
 switch modes recursively.
 
-A field annotated only as `BaseTransform` can hold a regular transform,
-metadata or an entire data module. Its instance and batch types come from
-the annotation. Pyright infers `object` for its model input because these
-three kinds of transform produce different values. Use a concrete transform
-or a more specific base class when your model needs the precise field type.
+A field declared as `BaseTransform[S, T, I, B]` can hold any transform.
+Its instance type is `I` and its batch type is `B`. In model input mode,
+the possible values have type `B | None | DataModule[AsModelInput]`.
+Pyright also uses this conservative type for custom classes that inherit
+directly from `BaseTransform`. Narrow the value before using it if needed.
+Concrete built-in annotations such as `ScalarTransform`, `MetadataTransform`
+and `Tokenizer` give more precise model input types.
 
 **Key features:**
 
@@ -195,24 +195,18 @@ Arrays are shared with the original batch. A `MetadataTransform` field has
 both type and value `None` in model input mode. Other transforms keep their
 batched values, including static values used by the model.
 
-Use `ml.MetadataTransform` for pass-through values. Inherit from
-`ml.BaseMetadataTransform` when you need custom extraction or collation.
+Use the `accessor` argument to extract or format a metadata value.
+For example, given a field `id: ml.MetadataTransform[dict, str]`, configure
+its transform with the following expression.
 
 ```python
-from collections.abc import Sequence
-
-class ExampleId(ml.BaseMetadataTransform[dict, int, str, tuple[str, ...]]):
-    def instance(self, obj: int, /) -> str:
-        return f"example-{obj}"
-
-    def batch(self, batch: Sequence[str], /) -> tuple[str, ...]:
-        return tuple(batch)
+ml.MetadataTransform(accessor=lambda row: f"example-{row['id']}")
 ```
 
-A field declared as `id: ExampleId` has type `str` on an instance,
-`tuple[str, ...]` on a batch and `None` on model inputs. The same rules
-apply to subclasses. The independent `__is_static__` flag controls how JAX
-handles a field when you pass a full batch to JIT.
+The field has type `str` on an instance, `Sequence[str]` on a batch and
+`None` on model inputs. Subclasses of `MetadataTransform` follow the same
+rule. The independent `__is_static__` flag controls how JAX handles the
+field when you pass a full batch to JIT.
 
 When using named transforms in workflow configuration, the field annotation
 determines which registry resolves the name. Register custom transforms on
@@ -221,8 +215,6 @@ the base class that matches the field.
 | Field annotation | Example registered name |
 | --- | --- |
 | `ml.BaseTransform` | `scalar`, `metadata`, `tokenizer` |
-| `ml.BaseFieldTransform` | `scalar` |
-| `ml.BaseMetadataTransform` | `metadata` |
 | `ml.DataModule` | `tokenizer` |
 
 Torch and Flax pass the full batch to the model by default. To use the

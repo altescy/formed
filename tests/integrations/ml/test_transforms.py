@@ -9,8 +9,6 @@ from typing_extensions import TypeVar
 
 from formed.common.iterutils import batched
 from formed.integrations.ml import (
-    BaseFieldTransform,
-    BaseMetadataTransform,
     BaseTransform,
     CharacterTextAnalyzer,
     DataModule,
@@ -52,8 +50,8 @@ def test_transform_registries() -> None:
     from formed.workflow.colt import COLT_BUILDER
 
     class Fields(DataModule):
-        id: BaseMetadataTransform
-        value: BaseFieldTransform
+        id: BaseTransform
+        value: BaseTransform
         text: DataModule
 
     dm = COLT_BUILDER(
@@ -111,29 +109,60 @@ def test_nested_data_modules_compose_as_transforms() -> None:
     assert dm.model_inputs(dm.batch([{}])).group is None
 
 
+def test_model_inputs_respect_concrete_transform_with_an_abstract_annotation() -> None:
+    class Words(BaseTransform[dict, str, str, Sequence[str]]):
+        def instance(self, obj: str, /) -> str:
+            return obj.lower()
+
+        def batch(self, batch: Sequence[str], /) -> Sequence[str]:
+            return tuple(batch)
+
+    class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
+        text: BaseTransform[dict, str, str, Sequence[str]]
+        words: Words
+
+    rows = [{"text": "A"}, {"text": "B"}]
+    words = Sample(text=Words(), words=Words(accessor="text"))
+    batch = words.batch(rows)
+    assert_type(batch.text, Sequence[str])
+    inputs = words.model_inputs(batch)
+    assert_type(inputs.text, Sequence[str] | DataModule[AsModelInput] | None)
+    assert_type(inputs.words, Sequence[str] | DataModule[AsModelInput] | None)
+    assert inputs.words is batch.words
+    assert inputs.text is batch.text
+    assert inputs.text == ("a", "b")
+
+    metadata = Sample(text=MetadataTransform(), words=Words(accessor="text"))
+    batch = metadata.batch(rows)
+    inputs = metadata.model_inputs(batch)
+    assert inputs.text is None
+    assert inputs.words == ("a", "b")
+    assert batch.text == ["A", "B"]
+
+
 def test_custom_metadata_transform() -> None:
-    class Tags(BaseMetadataTransform[dict, InputT, str, tuple[str, ...]]):
-        def instance(self, obj: InputT, /) -> str:
-            return f"tag-{obj}"
+    class Tags(MetadataTransform[dict, str]):
+        def instance(self, value: str, /) -> str:
+            return f"tag-{value}"
 
         def batch(self, batch: Sequence[str], /) -> tuple[str, ...]:
             return tuple(batch)
 
-    class Ids(Tags[int]):
+    class Ids(Tags):
         pass
 
     class Sample(DataModule[DataModuleModeT, dict, "Sample[AsInstance]", "Sample[AsBatch]", "Sample[AsModelInput]"]):
         id: Ids
-        tag: Extra[Tags[str]] = Extra.default()
+        tag: Extra[Tags] = Extra.default()
 
-    dm = Sample(id=Ids(), tag=Tags[str]())
+    dm = Sample(id=Ids(accessor=lambda row: str(row["id"])), tag=Tags())
     instance = dm.instance({"id": 42, "tag": "a"})
     assert_type(instance.id, str)
     assert_type(instance.tag, str | None)
     assert instance.id == "tag-42"
     batch = dm.batch([instance])
-    assert_type(batch.id, tuple[str, ...])
-    assert_type(batch.tag, tuple[str, ...] | None)
+    assert_type(batch.id, Sequence[str])
+    assert_type(batch.tag, Sequence[str] | None)
     inputs = dm.model_inputs(batch)
     assert_type(inputs.id, None)
     assert_type(inputs.tag, None)
@@ -159,7 +188,7 @@ def test_extra_requires_consistent_presence_within_a_batch() -> None:
 
 
 def test_model_inputs_preserve_values_and_drop_only_metadata() -> None:
-    class StaticScale(BaseFieldTransform[dict, int, int, tuple[int, ...]]):
+    class StaticScale(BaseTransform[dict, int, int, tuple[int, ...]]):
         __is_static__ = True
 
         def instance(self, obj: int, /) -> int:
@@ -283,7 +312,7 @@ def test_jax_keeps_explicit_static_values() -> None:
             return tuple(batch)
 
     class Sample(DataModule):
-        scale: BaseMetadataTransform[Any, int, int, Sequence[int]]
+        scale: MetadataTransform[Any, int]
         value: ScalarTransform
 
     dm = Sample(scale=Scale(), value=ScalarTransform())

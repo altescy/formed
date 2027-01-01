@@ -1,4 +1,4 @@
-from .base import BaseFieldTransform, BaseMetadataTransform, BaseTransform, DataModule, Extra, Param, register_dataclass
+from .base import BaseTransform, DataModule, Extra, Param, register_dataclass
 from .basic import (
     LabelIndexer,
     MetadataTransform,
@@ -11,8 +11,6 @@ from .nlp import TextIndexer, TokenCharactersIndexer, Tokenizer, TokenSequenceIn
 
 __all__ = [
     # base
-    "BaseFieldTransform",
-    "BaseMetadataTransform",
     "BaseTransform",
     "DataModule",
     "Extra",

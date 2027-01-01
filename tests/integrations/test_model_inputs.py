@@ -151,20 +151,18 @@ if TYPE_CHECKING:
     from formed.integrations.flax.types import IEvaluator
     from formed.integrations.ml.types import AsBatch, AsInstance, AsModelInput, DataModuleModeT
 
-    # Only the base class determines whether a field is present in model inputs.
+    # The public transform signature still has four parameters.
     ml.BaseTransform[dict, str, str, list[str], None]  # pyright: ignore[reportInvalidTypeArguments]
-    ml.BaseFieldTransform[dict, str, str, list[str], None]  # pyright: ignore[reportInvalidTypeArguments]
-    ml.BaseMetadataTransform[dict, str, str, list[str], list[str]]  # pyright: ignore[reportInvalidTypeArguments]
 
     class Fields(ml.DataModule[DataModuleModeT, dict, "Fields[AsInstance]", "Fields[AsBatch]", "Fields[AsModelInput]"]):
-        value: ml.BaseFieldTransform[dict, str, str, list[str]]
-        tag: ml.BaseMetadataTransform[dict, str, str, list[str]]
+        value: ml.ScalarTransform
+        tag: ml.MetadataTransform[dict, str]
 
     def check_field_kinds(dm: Fields, batch: Fields[AsBatch]) -> None:
-        assert_type(batch.value, list[str])
-        assert_type(batch.tag, list[str])
+        assert_type(batch.value, numpy.ndarray)
+        assert_type(batch.tag, Sequence[str])
         inputs = dm.model_inputs(batch)
-        assert_type(inputs.value, list[str])
+        assert_type(inputs.value, numpy.ndarray)
         assert_type(inputs.tag, None)
         Fields(value=dm.value, tag=dm.tag)
         Fields(value=dm.tag, tag=dm.tag)  # pyright: ignore[reportArgumentType]
@@ -173,17 +171,23 @@ if TYPE_CHECKING:
     class Container(
         ml.DataModule[DataModuleModeT, dict, "Container[AsInstance]", "Container[AsBatch]", "Container[AsModelInput]"]
     ):
+        tag: ml.BaseTransform[dict, str, str, Sequence[str]]
         field: ml.BaseTransform[dict, dict, Fields[AsInstance], Fields[AsBatch]]
         optional: ml.Extra[ml.BaseTransform[dict, dict, Fields[AsInstance], Fields[AsBatch]]] = ml.Extra.default()
 
     def check_general_transform(dm: Fields, batch: Container[AsBatch]) -> None:
-        container = Container(field=dm, optional=dm)
+        container = Container(tag=ml.MetadataTransform(), field=dm, optional=dm)
+        assert_type(batch.tag, Sequence[str])
         assert_type(batch.field, Fields[AsBatch])
         assert_type(batch.optional, Fields[AsBatch] | None)
         inputs = container.model_inputs(batch)
-        assert_type(inputs.field, object)
-        assert_type(inputs.optional, object)
-        inputs.field.tag  # pyright: ignore[reportAttributeAccessIssue]
+        assert_type(inputs.tag, Sequence[str] | ml.DataModule[AsModelInput] | None)
+        inputs.tag[0]  # pyright: ignore[reportOptionalSubscript, reportIndexIssue]
+        if isinstance(inputs.tag, Sequence):
+            assert_type(inputs.tag[0], str)
+        assert_type(inputs.field, Fields[AsBatch] | None | ml.DataModule[AsModelInput])
+        assert_type(inputs.optional, Fields[AsBatch] | None | ml.DataModule[AsModelInput])
+        inputs.field.tag  # pyright: ignore[reportAttributeAccessIssue, reportOptionalMemberAccess]
 
     class Samples(
         ml.DataModule[DataModuleModeT, dict, "Samples[AsInstance]", "Samples[AsBatch]", "Samples[AsModelInput]"]
