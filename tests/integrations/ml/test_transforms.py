@@ -279,13 +279,15 @@ def test_data_mode_is_set_before_post_init_and_survives_replace() -> None:
 
         def __post_init__(self) -> None:
             super().__post_init__()
-            if self.__mode__ is None:
+            if self.__mode__ == DataModuleMode.AS_CONVERTER:
                 assert self.scale == 2
                 assert isinstance(self.value, ScalarTransform)
             else:
                 assert self.scale is None
 
     dm = Sample(value=ScalarTransform())
+    assert_type(dm.__mode__, AsConverter)
+    assert dm.__mode__ == DataModuleMode.AS_CONVERTER
     instance = dataclasses.replace(dm.instance({"value": 3}))
     batch = dataclasses.replace(dm.batch([instance]))
     inputs = dataclasses.replace(dm.model_inputs(batch))
@@ -296,6 +298,11 @@ def test_data_mode_is_set_before_post_init_and_survives_replace() -> None:
     assert batch.__mode__ == DataModuleMode.AS_BATCH
     assert inputs.__mode__ == DataModuleMode.AS_MODEL_INPUT
     assert len(batch) == len(inputs) == 1
+
+    restored = Sample.__new__(Sample)
+    restored.__setstate__({**dm.__getstate__(), "__mode__": None})
+    assert restored.__mode__ == DataModuleMode.AS_CONVERTER
+    assert restored.instance({"value": 3}).value == 3
 
 
 @pytest.mark.parametrize("accessor", ["payload", lambda row: row["payload"]])

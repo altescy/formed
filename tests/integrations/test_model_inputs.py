@@ -186,6 +186,17 @@ if TYPE_CHECKING:
         Fields(value=dm.tag, tag=dm.tag)  # pyright: ignore[reportArgumentType]
         Fields(value=dm.value, tag=dm.value)  # pyright: ignore[reportArgumentType]
 
+    def check_mode_boundaries(dm: Fields, instance: Fields[AsInstance]) -> None:
+        Fields[AsModelInput](value=dm.value, tag=dm.tag)  # pyright: ignore[reportArgumentType]
+        Fields[AsBatch](value=dm.value, tag=dm.tag)  # pyright: ignore[reportArgumentType]
+        Fields[AsInstance](value=dm.value, tag=dm.tag)  # pyright: ignore[reportArgumentType]
+        _wrong: Fields[AsModelInput] = Fields(value=dm.value, tag=dm.tag)  # pyright: ignore[reportAssignmentType]
+        Fields(value=dm.value, tag=dm.tag, _batch_size=1)  # pyright: ignore[reportCallIssue]
+        Fields(value=dm.value, tag=dm.tag, _static_fields=())  # pyright: ignore[reportCallIssue]
+        instance.value = 1.0
+        instance.value = dm.value  # pyright: ignore[reportAttributeAccessIssue]
+        instance.tag = dm.tag  # pyright: ignore[reportAttributeAccessIssue]
+
     T = TypeVar("T")
 
     class Collect(ml.BaseTransform[dict, T, T, Sequence[T]]):
@@ -234,6 +245,12 @@ if TYPE_CHECKING:
 
     def check_union(inputs: Mixed[AsModelInput]) -> None:
         inputs.tag[0]  # pyright: ignore[reportOptionalSubscript]
+        tag = inputs.tag
+        if tag is None:
+            assert_type(inputs, Mixed[AsModelInput])
+            assert_type(inputs.item, Fields[AsModelInput] | numpy.ndarray | None)
+        else:
+            assert_type(tag, numpy.ndarray)
         if isinstance(inputs.item, Fields):
             inputs.item.tag[0]  # pyright: ignore[reportOptionalSubscript]
 
@@ -243,6 +260,10 @@ if TYPE_CHECKING:
         tag: ml.BaseTransform[dict, str, str, Sequence[str]]
         field: ml.BaseTransform[dict, dict, Fields[AsInstance], Fields[AsBatch]]
         optional: ml.Extra[ml.BaseTransform[dict, dict, Fields[AsInstance], Fields[AsBatch]]] = ml.Extra.default()
+
+    def check_general_modes(x: Container[AsBatch | AsModelInput]) -> None:
+        assert_type(x.tag, Sequence[str] | ml.DataModule[AsModelInput] | None)
+        assert_type(x.optional, Fields[AsBatch] | None | ml.DataModule[AsModelInput])
 
     def check_general_transform(dm: Fields, batch: Container[AsBatch]) -> None:
         container = Container(tag=ml.MetadataTransform(), field=dm, optional=dm)
@@ -289,6 +310,16 @@ if TYPE_CHECKING:
         dm.model_inputs(instance)  # pyright: ignore[reportArgumentType]
         dm.model_inputs(inputs)  # pyright: ignore[reportArgumentType]
         batch.model_inputs(batch)  # pyright: ignore[reportAttributeAccessIssue]
+        batch.label = ml.LabelIndexer()  # pyright: ignore[reportAttributeAccessIssue]
+        inputs.label = ml.LabelIndexer()  # pyright: ignore[reportAttributeAccessIssue]
+        inputs.note = ml.MetadataTransform()  # pyright: ignore[reportAttributeAccessIssue]
+
+    def check_batch_or_inputs(data: Samples[AsBatch | AsModelInput]) -> None:
+        assert_type(data.id, Sequence[str] | None)
+        assert_type(data.note, Sequence[str] | None)
+        assert_type(data.text, ml.Tokenizer[AsBatch] | ml.Tokenizer[AsModelInput])
+        assert_type(data.label, numpy.ndarray | None)
+        data.id[0]  # pyright: ignore[reportOptionalSubscript]
 
     def check_modes(
         dm: Samples,

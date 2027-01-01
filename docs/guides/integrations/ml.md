@@ -129,8 +129,11 @@ A single DataModule class describes four views of the same fields.
 | `AsBatch` | `datamodule.batch(instances)` | Batched values including metadata |
 | `AsModelInput` | `datamodule.model_inputs(batch)` | Batched values with metadata set to `None` |
 
-Declare the return types for each conversion on the data module. The base
-class supplies all three methods.
+Construct the converter and use its methods to create the other three
+views. A mode annotation such as `AsModelInput` describes the result of
+a conversion. Supplying the type argument alone does not convert data.
+Declare the return types on the data module. The base class supplies all
+three methods.
 
 ```python
 from typing import Any
@@ -219,6 +222,9 @@ Arrays are shared with the original batch. A `MetadataTransform` field has
 both type and value `None` in model input mode. Other transforms keep their
 batched values, including static values used by the model.
 
+An `accessor` stays on the converter, including on nested data modules.
+Instances, batches and model inputs have `accessor=None`.
+
 Use the `accessor` argument to extract or format a metadata value.
 For example, given a field `id: ml.MetadataTransform[dict, str]`, configure
 its transform with the following expression.
@@ -231,6 +237,10 @@ The field has type `str` on an instance, `Sequence[str]` on a batch and
 `None` on model inputs. Subclasses of `MetadataTransform` follow the same
 rule. The independent `__is_static__` flag controls how JAX handles the
 field when you pass a full batch to JIT.
+
+For a field declared as a union of transforms, assign the field value to
+a local variable before checking it against `None`. This lets Pyright
+narrow the value without treating the whole data module as unreachable.
 
 When using named transforms in workflow configuration, the field annotation
 determines which registry resolves the name. Register custom transforms on

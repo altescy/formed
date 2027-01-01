@@ -57,7 +57,9 @@ AsInstance: TypeAlias = Literal[DataModuleMode.AS_INSTANCE]
 AsConverter: TypeAlias = Literal[DataModuleMode.AS_CONVERTER]
 AsModelInput: TypeAlias = Literal[DataModuleMode.AS_MODEL_INPUT]
 
-DataModuleModeT = TypeVar("DataModuleModeT", bound=DataModuleMode, default="AsConverter")
+DataModuleModeT = TypeVar(
+    "DataModuleModeT", bound=AsConverter | AsInstance | AsBatch | AsModelInput, default="AsConverter"
+)
 
 
 @runtime_checkable

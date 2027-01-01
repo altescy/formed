@@ -166,7 +166,7 @@ def _register_datamodule(cls: type, fields: Sequence[dataclasses.Field]) -> None
                 register_dataclass(field_class)
 
     def flatten_with_keys(obj: Any) -> tuple[list[tuple[Any, Any]], _ConverterRef | tuple[Any, ...]]:
-        if obj.__mode__ in (None, DataModuleMode.AS_CONVERTER):
+        if obj.__mode__ == DataModuleMode.AS_CONVERTER:
             # Fitted transforms contain host-only state, including init=False fields.
             return [], _ConverterRef(obj)
         static = obj._static_fields
@@ -273,6 +273,7 @@ class _AcceptsBaseTransform(Protocol):
     def __set__(self, instance: "DataModule[AsConverter]", value: "BaseTransform") -> None: ...
 
 
+_ProjectedT = TypeVar("_ProjectedT")
 _Mode = TypeVar("_Mode", bound=DataModuleMode, contravariant=True)
 
 
@@ -357,7 +358,7 @@ class Extra(Generic[_BaseTransformT_co]):
 
     def __set__(
         self: "Extra[_BaseTransformT]",
-        instance: "DataModule",
+        instance: "DataModule[AsConverter]",
         value: _BaseTransformT | None,
     ) -> None: ...
 
@@ -390,6 +391,13 @@ class Extra(Generic[_BaseTransformT_co]):
         instance: "DataModule[AsConverter]",
         owner: type["DataModule[AsConverter]"],
     ) -> _BaseTransformT_co | None: ...
+
+    @overload
+    def __get__(
+        self: "_Field[AsConverter, _Field[AsBatch | AsModelInput, _T] | None]",
+        instance: "DataModule[AsBatch | AsModelInput]",
+        owner: type["DataModule[AsBatch | AsModelInput]"],
+    ) -> _T | None: ...
 
     def __get__(
         self,
@@ -601,9 +609,9 @@ class BaseTransform(
 
     @overload
     def __set__(
-        self,
+        self: "BaseTransform[Any, Any, InstanceT, Any]",
         instance: "DataModule[AsInstance]",
-        value: InstanceT_co | Self,
+        value: InstanceT,
     ) -> None: ...
 
     @overload
@@ -663,13 +671,6 @@ class BaseTransform(
 
     @overload
     def __get__(
-        self: "BaseTransform[BatchT_co]",
-        instance: Extra,
-        owner: type[Extra],
-    ) -> BatchT_co | None: ...
-
-    @overload
-    def __get__(
         self,
         instance: "DataModule[AsInstance]",
         owner: type["DataModule[AsInstance]"],
@@ -678,16 +679,17 @@ class BaseTransform(
     @overload
     def __get__(
         self,
-        instance: Extra,
-        owner: type[Extra],
-    ) -> InstanceT_co | None: ...
-
-    @overload
-    def __get__(
-        self,
         instance: "DataModule[AsConverter]",
         owner: type["DataModule[AsConverter]"],
     ) -> Self: ...
+
+    # A reader accepting either mode must account for both field types.
+    @overload
+    def __get__(
+        self: "_Field[AsModelInput, _ProjectedT]",
+        instance: "DataModule[AsBatch | AsModelInput]",
+        owner: type["DataModule[AsBatch | AsModelInput]"],
+    ) -> BatchT_co | _ProjectedT: ...
 
     @overload
     def __get__(
@@ -698,8 +700,8 @@ class BaseTransform(
 
     def __get__(
         self,
-        instance: Union["DataModule", Extra],
-        owner: type["DataModule"] | type[Extra],
+        instance: "DataModule",
+        owner: type["DataModule"],
     ) -> InstanceT_co | Self | Any | BatchT_co | None: ...
 
     @contextmanager
@@ -882,16 +884,18 @@ class DataModule(
 
     __is_datamodule__: ClassVar[Literal[True]] = True
 
-    # dataclasses.replace must carry this state through __init__ before __post_init__.
-    # Only the converter's fields belong in the typed constructor.
+    # Only converters use the default. Keeping its literal type lets Pyright
+    # reject construction of a data mode without a conversion.
+    __mode__: _DataModuleModeT_co = dataclasses.field(  # pyright: ignore[reportAssignmentType]
+        default=DataModuleMode.AS_CONVERTER, repr=False, compare=False
+    )
+    # dataclasses.replace carries these private values through __init__.
     if typing.TYPE_CHECKING:
         _static_fields: tuple[str, ...] = dataclasses.field(init=False)
         _batch_size: int | None = dataclasses.field(init=False)
-        __mode__: _DataModuleModeT_co | None = dataclasses.field(init=False)
     else:
         _static_fields: tuple[str, ...] = dataclasses.field(default=(), repr=False, compare=False)
         _batch_size: int | None = dataclasses.field(default=None, repr=False, compare=False)
-        __mode__: _DataModuleModeT_co | None = dataclasses.field(default=None, repr=False, compare=False)
 
     @classmethod
     @cache
@@ -907,7 +911,7 @@ class DataModule(
 
     def __post_init__(self) -> None:
         params = self.__get_param_fields__()
-        if self.__mode__ not in (None, DataModuleMode.AS_CONVERTER):
+        if self.__mode__ != DataModuleMode.AS_CONVERTER:
             self.accessor = None
             for name in params:
                 setattr(self, name, None)
@@ -926,9 +930,7 @@ class DataModule(
 
     @property
     def __field_transforms__(self) -> Mapping[str, BaseTransform]:
-        assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
-            "Field transforms are only available in converter mode"
-        )
+        assert self.__mode__ == DataModuleMode.AS_CONVERTER, "Field transforms are only available in converter mode"
         params = self.__get_param_fields__()
         transforms = {}
         for field in dataclasses.fields(self):
@@ -959,7 +961,7 @@ class DataModule(
             Can only be called in AsConverter mode.
 
         """
-        assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
+        assert self.__mode__ == DataModuleMode.AS_CONVERTER, (
             "DataModule must be in converter mode to enter training mode"
         )
         with ExitStack() as stack:
@@ -991,7 +993,7 @@ class DataModule(
             - Extra fields can be `None` if data is missing
 
         """
-        assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
+        assert self.__mode__ == DataModuleMode.AS_CONVERTER, (
             "DataModule must be in converter mode to create an instance"
         )
 
@@ -1033,9 +1035,7 @@ class DataModule(
             ValueError: An extra field is present for only part of the batch.
 
         """
-        assert self.__mode__ in (None, DataModuleMode.AS_CONVERTER), (
-            "DataModule must be in converter mode to create a batch"
-        )
+        assert self.__mode__ == DataModuleMode.AS_CONVERTER, "DataModule must be in converter mode to create a batch"
 
         instances = [item if isinstance(item, DataModule) else self.instance(item) for item in instances]
         fields = {}
@@ -1077,7 +1077,7 @@ class DataModule(
         Nested data modules switch modes recursively. Metadata becomes None
         and ordinary batched values (including arrays) are shared with the batch.
         """
-        if self.__mode__ not in (None, DataModuleMode.AS_CONVERTER):
+        if self.__mode__ != DataModuleMode.AS_CONVERTER:
             raise TypeError("model_inputs must be called on a converter")
         if type(self) is not type(batch) or batch.__mode__ != DataModuleMode.AS_BATCH:
             raise TypeError(f"Expected a batch of {type(self).__name__}")
@@ -1112,7 +1112,9 @@ class DataModule(
         return {field.name: getattr(self, field.name) for field in dataclasses.fields(self)}
 
     def __setstate__(self, state: Mapping[str, Any]) -> None:
-        setattr(self, "__mode__", state.get("__mode__", None))
         for field in dataclasses.fields(self):
             if field.name in state:
                 setattr(self, field.name, state[field.name])
+        # Previously, fitted converters were serialized with a None mode.
+        if self.__mode__ is None:
+            setattr(self, "__mode__", DataModuleMode.AS_CONVERTER)
