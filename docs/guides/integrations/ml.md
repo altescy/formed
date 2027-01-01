@@ -135,6 +135,11 @@ a conversion. Supplying the type argument alone does not convert data.
 Declare the return types on the data module. The base class supplies all
 three methods.
 
+For a function that accepts both a batch and model inputs, use a union of
+the two views, such as `Samples[AsBatch] | Samples[AsModelInput]`. This
+keeps metadata optional inside the function and excludes converters and
+individual instances.
+
 ```python
 from typing import Any
 

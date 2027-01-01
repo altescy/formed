@@ -273,7 +273,6 @@ class _AcceptsBaseTransform(Protocol):
     def __set__(self, instance: "DataModule[AsConverter]", value: "BaseTransform") -> None: ...
 
 
-_ProjectedT = TypeVar("_ProjectedT")
 _Mode = TypeVar("_Mode", bound=DataModuleMode, contravariant=True)
 
 
@@ -391,13 +390,6 @@ class Extra(Generic[_BaseTransformT_co]):
         instance: "DataModule[AsConverter]",
         owner: type["DataModule[AsConverter]"],
     ) -> _BaseTransformT_co | None: ...
-
-    @overload
-    def __get__(
-        self: "_Field[AsConverter, _Field[AsBatch | AsModelInput, _T] | None]",
-        instance: "DataModule[AsBatch | AsModelInput]",
-        owner: type["DataModule[AsBatch | AsModelInput]"],
-    ) -> _T | None: ...
 
     def __get__(
         self,
@@ -682,14 +674,6 @@ class BaseTransform(
         instance: "DataModule[AsConverter]",
         owner: type["DataModule[AsConverter]"],
     ) -> Self: ...
-
-    # A reader accepting either mode must account for both field types.
-    @overload
-    def __get__(
-        self: "_Field[AsModelInput, _ProjectedT]",
-        instance: "DataModule[AsBatch | AsModelInput]",
-        owner: type["DataModule[AsBatch | AsModelInput]"],
-    ) -> BatchT_co | _ProjectedT: ...
 
     @overload
     def __get__(

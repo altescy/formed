@@ -212,7 +212,7 @@ if TYPE_CHECKING:
         param: ml.Param[Collect[str]]
         limit: ml.Param[int] = ml.Param.default(10)
 
-    def check_param_modes(dm: Custom[DataModuleModeT], data: Custom[AsBatch | AsModelInput]) -> None:
+    def check_param_modes(dm: Custom[DataModuleModeT], data: Custom[AsBatch] | Custom[AsModelInput]) -> None:
         assert_type(dm.limit, int | None)
         assert_type(data.limit, None)
 
@@ -268,7 +268,7 @@ if TYPE_CHECKING:
         field: ml.BaseTransform[dict, dict, Fields[AsInstance], Fields[AsBatch]]
         optional: ml.Extra[ml.BaseTransform[dict, dict, Fields[AsInstance], Fields[AsBatch]]] = ml.Extra.default()
 
-    def check_general_modes(x: Container[AsBatch | AsModelInput]) -> None:
+    def check_general_modes(x: Container[AsBatch] | Container[AsModelInput]) -> None:
         assert_type(x.tag, Sequence[str] | ml.DataModule[AsModelInput] | None)
         assert_type(x.optional, Fields[AsBatch] | None | ml.DataModule[AsModelInput])
 
@@ -307,6 +307,10 @@ if TYPE_CHECKING:
         assert_type(batch.text, ml.Tokenizer[AsBatch])
         inputs = dm.model_inputs(batch)
         assert_type(inputs, Samples[AsModelInput])
+        check_batch_or_inputs(batch)
+        check_batch_or_inputs(inputs)
+        check_batch_or_inputs(instance)  # pyright: ignore[reportArgumentType]
+        check_batch_or_inputs(dm)  # pyright: ignore[reportArgumentType]
         assert_type(inputs.id, None)
         assert_type(inputs.note, None)
         assert_type(inputs.text, ml.Tokenizer[AsModelInput])
@@ -321,7 +325,7 @@ if TYPE_CHECKING:
         inputs.label = ml.LabelIndexer()  # pyright: ignore[reportAttributeAccessIssue]
         inputs.note = ml.MetadataTransform()  # pyright: ignore[reportAttributeAccessIssue]
 
-    def check_batch_or_inputs(data: Samples[AsBatch | AsModelInput]) -> None:
+    def check_batch_or_inputs(data: Samples[AsBatch] | Samples[AsModelInput]) -> None:
         assert_type(data.id, Sequence[str] | None)
         assert_type(data.note, Sequence[str] | None)
         assert_type(data.text, ml.Tokenizer[AsBatch] | ml.Tokenizer[AsModelInput])
