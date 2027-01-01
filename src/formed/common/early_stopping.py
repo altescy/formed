@@ -11,6 +11,8 @@ class EarlyStoppingDecision(IntEnum):
 
 
 class EarlyStoppingMonitor:
+    """Track a prefixed metric and signal when to save a checkpoint or stop training."""
+
     def __init__(self, metric: str, patience: int) -> None:
         self.name = metric.lstrip("-+")
         self._minimize = metric.startswith("-")
