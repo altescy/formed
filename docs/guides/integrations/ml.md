@@ -14,9 +14,10 @@ The `formed.integrations.ml` module provides framework-agnostic machine learning
 
 The data transformation system provides a structured way to convert raw data into model-ready batches:
 
-- **BaseTransform** keeps batched values such as label indices in model inputs.
+- **BaseTransform** provides the shared interface for individual fields and entire data modules.
+- **BaseFieldTransform** keeps batched values such as label indices in model inputs.
 - **BaseMetadataTransform** keeps values such as example IDs in the full batch and sets them to `None` in model inputs.
-- **DataModule**: Container for composing multiple transforms with nested structure preservation
+- **DataModule** combines transforms and can itself be used as a transform at any nesting depth.
 - **Transformation pipeline**: Raw data → `instance()` → batchable instances → `batch()` → batches
 
 ### Basic Example
@@ -75,9 +76,13 @@ for batch in map(datamodule.batch, batched(train_instances, batch_size=2)):
 
 ### Field transforms
 
-Both `BaseTransform` and `BaseMetadataTransform` take four type arguments
-in order, describing the source object, the value extracted by the accessor,
-the instance value and the batch value. Implement two methods on either class.
+Use `BaseTransform` for generic code that accepts any transform, including
+a `DataModule`. Its four type arguments describe the source object, the value
+extracted by the accessor, the instance value and the batch value.
+
+For a custom field, inherit from `BaseFieldTransform` to keep the batch value
+in model inputs or `BaseMetadataTransform` to omit it. Both take the same four
+type arguments. Implement the following methods on either class.
 
 - **`instance(...)`**: Converts raw input data into a batchable instance
 - **`batch(...)`**: Converts a sequence of instances into a batch
@@ -93,11 +98,17 @@ This allows transforms to work with complex nested data structures without modif
 
 ### DataModule
 
-`DataModule` is a transformation module for handling nested data structures:
+A `DataModule` is a `BaseTransform`. Declare a nested data module just like
+any other field. For example, `text: ml.Tokenizer` lets the outer module
+apply `instance()` and `batch()` to the entire tokenizer. In model input mode,
+the nested field becomes a `Tokenizer[AsModelInput]` and its own fields
+switch modes recursively.
 
-- Inherit from `DataModule` and assign field transforms or nested data modules to its fields
-- Each field defines how that data element should be transformed
-- The structure is preserved through the transformation pipeline (raw → instance → batch)
+A field annotated only as `BaseTransform` can hold a regular transform,
+metadata or an entire data module. Its instance and batch types come from
+the annotation. Pyright infers `object` for its model input because these
+three kinds of transform produce different values. Use a concrete transform
+or a more specific base class when your model needs the precise field type.
 
 **Key features:**
 
@@ -209,7 +220,8 @@ the base class that matches the field.
 
 | Field annotation | Example registered name |
 | --- | --- |
-| `ml.BaseTransform` | `scalar` |
+| `ml.BaseTransform` | `scalar`, `metadata`, `tokenizer` |
+| `ml.BaseFieldTransform` | `scalar` |
 | `ml.BaseMetadataTransform` | `metadata` |
 | `ml.DataModule` | `tokenizer` |
 

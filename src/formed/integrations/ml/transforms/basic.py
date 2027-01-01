@@ -37,7 +37,7 @@ import numpy
 from typing_extensions import TypeVar
 
 from ..types import LabelT, VariableTensorBatch
-from .base import BaseMetadataTransform, BaseTransform
+from .base import BaseFieldTransform, BaseMetadataTransform, BaseTransform
 
 logger = getLogger(__name__)
 
@@ -46,6 +46,7 @@ _S = TypeVar("_S", default=Any)
 _T = TypeVar("_T", default=Any)
 
 
+@BaseTransform.register("metadata")
 @BaseMetadataTransform.register("metadata")
 class MetadataTransform(
     Generic[_S, _T],
@@ -84,7 +85,8 @@ class MetadataTransform(
 
 
 @BaseTransform.register("label")
-class LabelIndexer(BaseTransform[_S, LabelT, int, numpy.ndarray], Generic[_S, LabelT]):
+@BaseFieldTransform.register("label")
+class LabelIndexer(BaseFieldTransform[_S, LabelT, int, numpy.ndarray], Generic[_S, LabelT]):
     """Map labels to integer indices with vocabulary building and statistics tracking.
 
     LabelIndexer maintains a bidirectional mapping between labels and integer indices.
@@ -264,9 +266,10 @@ class LabelIndexer(BaseTransform[_S, LabelT, int, numpy.ndarray], Generic[_S, La
 
 
 @BaseTransform.register("scalar")
+@BaseFieldTransform.register("scalar")
 class ScalarTransform(
     Generic[_S],
-    BaseTransform[_S, float, float, numpy.ndarray],
+    BaseFieldTransform[_S, float, float, numpy.ndarray],
 ):
     """Transform scalar values into batched numpy arrays.
 
@@ -299,9 +302,10 @@ class ScalarTransform(
 
 
 @BaseTransform.register("tensor")
+@BaseFieldTransform.register("tensor")
 class TensorTransform(
     Generic[_S],
-    BaseTransform[_S, numpy.ndarray, numpy.ndarray, numpy.ndarray],
+    BaseFieldTransform[_S, numpy.ndarray, numpy.ndarray, numpy.ndarray],
 ):
     """Transform numpy arrays into batched tensors.
 
@@ -342,9 +346,10 @@ class TensorTransform(
 
 
 @BaseTransform.register("variable_tensor")
+@BaseFieldTransform.register("variable_tensor")
 class VariableTensorTransform(
     Generic[_S],
-    BaseTransform[_S, numpy.ndarray, numpy.ndarray, VariableTensorBatch[numpy.ndarray]],
+    BaseFieldTransform[_S, numpy.ndarray, numpy.ndarray, VariableTensorBatch[numpy.ndarray]],
 ):
     """Transform variable-size numpy arrays into padded batched tensors.
 
@@ -413,9 +418,10 @@ class VariableTensorTransform(
 
 
 @BaseTransform.register("tensor_sequence")
+@BaseFieldTransform.register("tensor_sequence")
 class TensorSequenceTransform(
     Generic[_S],
-    BaseTransform[_S, Sequence[numpy.ndarray], numpy.ndarray, VariableTensorBatch[numpy.ndarray]],
+    BaseFieldTransform[_S, Sequence[numpy.ndarray], numpy.ndarray, VariableTensorBatch[numpy.ndarray]],
 ):
     """Transform sequences of numpy arrays into padded batched tensors.
 

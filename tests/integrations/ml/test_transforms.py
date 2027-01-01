@@ -9,6 +9,7 @@ from typing_extensions import TypeVar
 
 from formed.common.iterutils import batched
 from formed.integrations.ml import (
+    BaseFieldTransform,
     BaseMetadataTransform,
     BaseTransform,
     CharacterTextAnalyzer,
@@ -26,7 +27,6 @@ from formed.integrations.ml import (
 from formed.integrations.ml.types import (  # noqa: F401
     AnalyzedText,
     AsBatch,
-    AsConverter,
     AsInstance,
     AsModelInput,
     Batch,
@@ -42,7 +42,7 @@ DataModuleT = TypeVar("DataModuleT", bound="DataModule", default=Any)
 TextInput = Union[str, Sequence[str], AnalyzedText]
 TextTransformT = TypeVar(
     "TextTransformT",
-    bound=BaseTransform[TextInput] | DataModule[AsConverter, TextInput],
+    bound=BaseTransform[TextInput],
     default=Any,
     covariant=True,
 )
@@ -53,7 +53,7 @@ def test_transform_registries() -> None:
 
     class Fields(DataModule):
         id: BaseMetadataTransform
-        value: BaseTransform
+        value: BaseFieldTransform
         text: DataModule
 
     dm = COLT_BUILDER(
@@ -63,6 +63,52 @@ def test_transform_registries() -> None:
     assert isinstance(dm.id, MetadataTransform)
     assert isinstance(dm.value, ScalarTransform)
     assert isinstance(dm.text, Tokenizer)
+    for name, cls in (("metadata", MetadataTransform), ("scalar", ScalarTransform), ("tokenizer", Tokenizer)):
+        transform = COLT_BUILDER({"type": name}, BaseTransform)
+        assert isinstance(transform, cls)
+        assert isinstance(transform, BaseTransform)
+
+
+def test_nested_data_modules_compose_as_transforms() -> None:
+    class Item(DataModule[DataModuleModeT, dict, "Item[AsInstance]", "Item[AsBatch]", "Item[AsModelInput]"]):
+        id: MetadataTransform[dict, str]
+        value: ScalarTransform
+
+    class Group(DataModule[DataModuleModeT, dict, "Group[AsInstance]", "Group[AsBatch]", "Group[AsModelInput]"]):
+        item: Item
+
+    class Dataset(
+        DataModule[DataModuleModeT, dict, "Dataset[AsInstance]", "Dataset[AsBatch]", "Dataset[AsModelInput]"]
+    ):
+        group: Extra[Group] = Extra.default()
+
+    def collate(
+        transform: BaseTransform[dict, dict, Dataset[AsInstance], Dataset[AsBatch]], row: dict
+    ) -> Dataset[AsBatch]:
+        with transform.train():
+            item = transform.instance(row)
+        assert item.group is not None
+        assert_type(item.group.item.id, str)
+        return transform.batch([item])
+
+    dm = Dataset(group=Group(item=Item(id=MetadataTransform(), value=ScalarTransform())))
+    assert issubclass(DataModule, BaseTransform)
+    assert isinstance(dm, BaseTransform)
+    batch = collate(dm, {"group": {"item": {"id": "a", "value": 3}}})
+    assert_type(batch.group, Group[AsBatch] | None)
+    assert batch.group is not None
+    assert_type(batch.group.item, Item[AsBatch])
+    assert_type(batch.group.item.id, Sequence[str])
+    inputs = dm.model_inputs(batch)
+    assert_type(inputs.group, Group[AsModelInput] | None)
+    assert inputs.group is not None
+    assert_type(inputs.group.item, Item[AsModelInput])
+    assert_type(inputs.group.item.id, None)
+    assert_type(inputs.group.item.value, numpy.ndarray)
+    assert inputs.group.item.id is None
+    assert inputs.group.item.value is batch.group.item.value
+    assert batch.group.item.id == ["a"]
+    assert dm.model_inputs(dm.batch([{}])).group is None
 
 
 def test_custom_metadata_transform() -> None:
@@ -113,7 +159,7 @@ def test_extra_requires_consistent_presence_within_a_batch() -> None:
 
 
 def test_model_inputs_preserve_values_and_drop_only_metadata() -> None:
-    class StaticScale(BaseTransform[dict, int, int, tuple[int, ...]]):
+    class StaticScale(BaseFieldTransform[dict, int, int, tuple[int, ...]]):
         __is_static__ = True
 
         def instance(self, obj: int, /) -> int:
@@ -330,6 +376,7 @@ class TestTextClassificationDataModule:
             InputT,
             "TextClassificationDataModule[AsInstance, InputT, TextTransformT]",
             "TextClassificationDataModule[AsBatch, InputT, TextTransformT]",
+            "TextClassificationDataModule[AsModelInput, InputT, TextTransformT]",
         ],
         Generic[DataModuleModeT, InputT, TextTransformT],
     ):
@@ -384,6 +431,12 @@ class TestTextClassificationDataModule:
         assert len(train_batches) == 5
 
         first_batch = train_batches[0]
+        assert_type(first_batch.text, Tokenizer[AsBatch])
+        inputs = datamodule.model_inputs(first_batch)
+        assert_type(inputs.text, Tokenizer[AsModelInput])
+        assert_type(inputs.text.surfaces.ids, numpy.ndarray)
+        assert inputs.text.surfaces.ids is first_batch.text.surfaces.ids
+        assert inputs.id is None
         assert first_batch.id == [f"example_{i}" for i in range(8)]
         assert isinstance(first_batch.text.surfaces.ids, numpy.ndarray)
         assert first_batch.text.surfaces.ids.shape == (8, 17)

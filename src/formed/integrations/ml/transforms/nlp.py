@@ -55,7 +55,7 @@ from ..types import (  # noqa: F401
     IDSequenceBatch,
     IIDSequenceBatch,
 )
-from .base import BaseTransform, DataModule, Extra, Param
+from .base import BaseFieldTransform, BaseTransform, DataModule, Extra, Param
 from .basic import TensorSequenceTransform, TensorTransform
 
 logger = getLogger(__name__)
@@ -65,8 +65,9 @@ _S = TypeVar("_S", default=Any)
 
 
 @BaseTransform.register("tokens")
+@BaseFieldTransform.register("tokens")
 class TokenSequenceIndexer(
-    BaseTransform[_S, Sequence[str], Sequence[str], IDSequenceBatch],
+    BaseFieldTransform[_S, Sequence[str], Sequence[str], IDSequenceBatch],
     Generic[_S],
 ):
     """Convert token sequences to integer indices with vocabulary building and filtering.
@@ -309,6 +310,7 @@ class TokenSequenceIndexer(
 
 
 @BaseTransform.register("text")
+@BaseFieldTransform.register("text")
 class TextIndexer(TokenSequenceIndexer[_S], Generic[_S]):
     """Index raw text using an injected analyzer for tokenization and reconstruction."""
 
@@ -324,6 +326,7 @@ class TextIndexer(TokenSequenceIndexer[_S], Generic[_S]):
 
 
 @BaseTransform.register("token_characters")
+@BaseFieldTransform.register("token_characters")
 class TokenCharactersIndexer(TokenSequenceIndexer[_S], Generic[_S]):
     """Character-level indexing for token sequences.
 
@@ -412,6 +415,7 @@ class TokenCharactersIndexer(TokenSequenceIndexer[_S], Generic[_S]):
         return sequences
 
 
+@BaseTransform.register("tokenizer")
 @DataModule.register("tokenizer")
 class Tokenizer(
     DataModule[
