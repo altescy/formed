@@ -96,8 +96,8 @@ class BaseDistributor(Registrable, abc.ABC, Generic[ModelInputT]):
         return inputs
 
     def gather(self, outputs: _T) -> _T:
-        """Combine the outputs of a mapped step in the original batch order."""
-        return outputs
+        """Preserve existing unreplicate overrides unless outputs need a separate merge."""
+        return self.unreplicate(outputs)
 
     @abc.abstractmethod
     def map(self, fn: _CallableT, static_argnums: Sequence[int] = ()) -> _CallableT:
@@ -195,6 +195,9 @@ class DataParallelDistributor(BaseDistributor[ModelInputT]):
         >>> # Map training step across devices
         >>> train_step = distributor.map(my_train_step)
 
+    Raises:
+        ValueError: If num_devices is outside the range from 1 to the local device count.
+
     Note:
         Batch size must be divisible by num_devices for proper sharding.
 
@@ -206,7 +209,10 @@ class DataParallelDistributor(BaseDistributor[ModelInputT]):
         num_devices: int | None = None,
     ) -> None:
         self._axis_name = axis_name
-        self._num_devices = num_devices or jax.local_device_count()
+        available = jax.local_device_count()
+        if num_devices is not None and not 1 <= num_devices <= available:
+            raise ValueError(f"num_devices must be between 1 and {available}, got {num_devices}")
+        self._num_devices = available if num_devices is None else num_devices
 
     def shard(self, inputs: ModelInputT) -> ModelInputT:
         """Shard inputs along the batch dimension across devices.
@@ -242,6 +248,10 @@ class DataParallelDistributor(BaseDistributor[ModelInputT]):
             Data from first device.
 
         """
+        if self._num_devices == 1:
+            # On a multi-device host Flax can treat a one-device pmap result as
+            # fully replicated and retain its leading device axis.
+            return jax.tree_util.tree_map(lambda x: x[0] if x.ndim else x, inputs)
         return flax.jax_utils.unreplicate(inputs)
 
     def gather(self, outputs: _T) -> _T:

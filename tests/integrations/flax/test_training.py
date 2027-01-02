@@ -169,7 +169,7 @@ def test_jit_preserves_fitted_converters_on_the_model() -> None:
 
 
 def test_gather_combines_predictions_and_averages_scalar_loss() -> None:
-    distributor = DataParallelDistributor(num_devices=2)
+    distributor = DataParallelDistributor()
     output = RegressorOutput(jax.numpy.arange(12).reshape(2, 3, 2), jax.numpy.array([1.0, 3.0]))
     combined = distributor.gather(output)
     assert_type(combined, RegressorOutput)
