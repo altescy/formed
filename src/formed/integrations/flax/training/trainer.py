@@ -55,7 +55,7 @@ from formed.common.ctxutils import cleanup_stack, closing
 from formed.common.rich import STDERR_CONSOLE
 from formed.workflow import Metrics, use_reporter, use_step_logger
 
-from ..distributors import BaseDistributor, SingleDeviceDistributor
+from ..distributors import BaseDistributor, DataParallelDistributor, SingleDeviceDistributor
 from ..model import BaseFlaxModel
 from ..random import require_rngs
 from ..types import BatchT, IDataLoader, IEvaluator, ItemT, ModelInputT, ModelOutputT, ModelParamsT
@@ -201,7 +201,16 @@ class FlaxTrainer(
             state = self._engine.create_state(rngs, self, model)
 
         train_step = self._distributor.map(self._engine.train_step, static_argnums=(2,))
-        eval_step = nnx.jit(self._engine.eval_step, static_argnums=(2,))
+        if isinstance(self._distributor, SingleDeviceDistributor):
+            eval_step = self._distributor.map(self._engine.eval_step, static_argnums=(2,))
+        else:
+            eval_step = nnx.jit(self._engine.eval_step, static_argnums=(2,))
+
+        keep_replicated = isinstance(self._distributor, DataParallelDistributor) and self._distributor.keep_replicated
+        replicated_state: TrainState | None = None
+        # Only the default engine guarantees one step per batch, including on resume.
+        count_steps = type(self._engine) is DefaultFlaxTrainingEngine
+        step = int(state.step)
 
         report = use_reporter()
 
@@ -215,7 +224,7 @@ class FlaxTrainer(
             assert state is not None
             for callback in self._callbacks:
                 callback.on_epoch_end(self, model, state, epoch)
-            report(Metrics({"epoch": epoch}, step=int(state.step)))
+            report(Metrics({"epoch": epoch}, step=step))
 
         def new_batch(epoch: int) -> None:
             assert state is not None
@@ -260,7 +269,7 @@ class FlaxTrainer(
             for callback in self._callbacks:
                 callback.on_log(self, model, state, metrics, prefix=prefix)
             values = {prefix + key: value for key, value in metrics.items()}
-            report(Metrics(values, step=int(state.step)))
+            report(Metrics(values, step=step))
 
         def do_evaluation(progress: Progress) -> None:
             if not val_dataset:
@@ -325,17 +334,23 @@ class FlaxTrainer(
                                 new_batch(epoch)
 
                                 sharded_inputs = self._distributor.shard(self._batch_to_inputs(batch))
-                                replicated_state = self._distributor.replicate(state)
+                                if not keep_replicated or replicated_state is None:
+                                    replicated_state = self._distributor.replicate(state)
+                                elif any(state.additional_states):
+                                    # Preserve first-replica semantics for batch statistics and RNGs.
+                                    replicated_state = replicated_state.replace(
+                                        additional_states=self._distributor.replicate(state.additional_states)
+                                    )
 
                                 replicated_state, sharded_output = train_step(sharded_inputs, replicated_state, self)
 
                                 state = self._distributor.unreplicate(replicated_state)
+                                step = step + 1 if count_steps else int(state.step)
                                 output = self._distributor.gather(sharded_output)
-                                assert state is not None
 
                                 update_metrics(evaluators, batch, output)
 
-                                if is_logging_step(int(state.step)):
+                                if is_logging_step(step):
                                     train_metrics = compute_metrics(evaluators)
                                     log(train_metrics, prefix=self._train_prefix)
                                     finalize_evaluation(train_metrics, prefix=self._train_prefix)
@@ -345,10 +360,10 @@ class FlaxTrainer(
 
                                 progress.advance(task)
 
-                                if is_eval_step(int(state.step)):
+                                if is_eval_step(step):
                                     do_evaluation(progress)
 
-                        if is_logging_epoch(epoch) and not is_logging_step(int(state.step)):
+                        if is_logging_epoch(epoch) and not is_logging_step(step):
                             train_metrics = compute_metrics(evaluators)
                             log(train_metrics, prefix=self._train_prefix)
                             finalize_evaluation(train_metrics, prefix=self._train_prefix)

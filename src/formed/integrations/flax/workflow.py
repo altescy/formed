@@ -145,6 +145,7 @@ def evaluate_flax_model(
     random_seed: int | None = None,
     *,
     batch_to_inputs: Callable[[BatchT], ModelInputT] = _identity,
+    jit: bool = False,
 ) -> Metrics:
     """Evaluate a Flax model on a dataset using the provided evaluator.
 
@@ -155,6 +156,8 @@ def evaluate_flax_model(
         dataloader: DataLoader that collates items into complete batches.
         batch_to_inputs: Optional conversion from the full batch to model inputs. Defaults to identity.
         params: Optional model parameters to use for evaluation.
+        jit: Compile the forward pass once per input signature. Use with JAX-compatible
+            inputs and outputs. Exclude changing metadata with batch_to_inputs.
 
     Returns:
         A read-only mapping of computed evaluation metrics.
@@ -166,12 +169,17 @@ def evaluate_flax_model(
         model.eval()
         evaluator.reset()
 
+        def forward(model: BaseFlaxModel[ModelInputT, ModelOutputT, ModelParamsT], inputs: ModelInputT) -> ModelOutputT:
+            return model(inputs, params)
+
+        predict = nnx.jit(forward) if jit else forward
+
         with (
             closing(dataloader(dataset)) as loader,
             progress(loader, desc="Evaluating model") as iterator,
         ):
             for batch in iterator:
-                output = model(batch_to_inputs(batch), params)
+                output = predict(model, batch_to_inputs(batch))
                 evaluator.update(batch, output)
 
         metrics = evaluator.compute()

@@ -138,16 +138,11 @@ class TrainState:
             meaningful results.
 
         """
-        total_norm = 0.0
-        has_gradients = False
-
-        for param in self.model.parameters():
-            if param.grad is not None:
-                has_gradients = True
-                param_norm = param.grad.data.norm(2)
-                total_norm += param_norm.item() ** 2
-
-        if not has_gradients:
+        # Keep partial norms on their device until the final scalar is needed.
+        norms = [param.grad.detach().norm(2) for param in self.model.parameters() if param.grad is not None]
+        if not norms:
             return None
-
-        return total_norm**0.5
+        stacked = torch.stack([norm.to(norms[0].device) for norm in norms])
+        if stacked.dtype in (torch.float16, torch.bfloat16):
+            stacked = stacked.float()
+        return stacked.norm(2).item()

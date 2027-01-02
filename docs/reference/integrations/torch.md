@@ -36,6 +36,19 @@ The full batch and selected inputs move to the model's device together.
 They share tensors after transfer. Evaluators and prediction postprocessors
 receive the full batch, including metadata, alongside the model output.
 
+## Device transfers and gradient accumulation
+
+When a loader returns pinned CPU tensors, `move_to_device` requests non-blocking
+CUDA copies. With the Torch data loader, set `pin_memory=True` and collate
+into tensors. Keep pinned source buffers unchanged until the copy finishes.
+
+For DDP, set `ddp_no_sync=True` on `DefaultTorchTrainingEngine` to synchronize
+gradients on the last batch of each accumulation window, including a shorter
+window at the end of an epoch. The default synchronizes every batch.
+When synchronization is deferred, intermediate gradients and gradient norms
+are local to each rank. Save a checkpoint per rank to resume within a window,
+or save only after an optimizer update.
+
 ::: formed.integrations.torch.context
 ::: formed.integrations.torch.dataloader
 ::: formed.integrations.torch.distributors

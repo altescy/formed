@@ -426,8 +426,18 @@ class TorchTrainer(
                                 batch, inputs = move_to_device(
                                     (batch, self._batch_to_inputs(batch)), self._distributor.device
                                 )
-                                output = self._engine.train_step(inputs, state, self)
-                                if index == batch_count:
+                                last_batch = index == batch_count
+                                if (
+                                    not last_batch
+                                    and isinstance(state.model, torch.nn.parallel.DistributedDataParallel)
+                                    and not self._engine.should_sync_gradients(state)
+                                ):
+                                    # DDP must see both forward and backward inside no_sync().
+                                    with state.model.no_sync():
+                                        output = self._engine.train_step(inputs, state, self)
+                                else:
+                                    output = self._engine.train_step(inputs, state, self)
+                                if last_batch:
                                     self._engine.flush_gradients(state)
 
                                 update_metrics(evaluators, batch, output)

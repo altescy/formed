@@ -64,12 +64,29 @@ outputs such as mean loss. Override `gather` for other output conventions,
 such as sums or per-class statistics. Replicated training state is restored
 separately from the first device.
 
+## Reducing per-batch overhead
+
+The following options are disabled by default.
+
+- Use `SingleDeviceDistributor(use_jax_jit=True)` for functional train and
+  evaluation steps with pytree inputs and outputs. Read updated statistics
+  and RNG state from the returned `TrainState`. Keep the default NNX transform
+  for steps that rely on updates to the original model or graph arguments.
+- Use `DataParallelDistributor(keep_replicated=True)` when all replicas apply
+  the same parameter and optimizer updates. Callbacks must treat the state as
+  read-only. The trainer still shares batch statistics and RNG state from
+  the first replica before the next step.
+- Use `jit=True` in `flax::evaluate` to compile the model forward pass with
+  NNX. This works best for repeated input shapes. Small datasets may spend
+  more time compiling than they save during evaluation.
+
 ## Training metrics
 
 `FlaxTrainer` uses the callable returned by `workflow.use_reporter()` to report
 evaluator results after `on_log` and before `on_eval_end`. The default
 prefixes are `train/` and `val/`. The trainer reports `epoch` at
-the end of each completed epoch. All reports use `int(state.step)`.
+the end of each completed epoch. The default engine counts steps from the initial `state.step` on the host.
+Custom engines provide the step number through the returned state.
 
 Remove `MlflowCallback` or `{ type: 'mlflow' }` from trainer callbacks.
 The MLflow workflow callback records these metrics on the training step

@@ -135,12 +135,20 @@ class SingleDeviceDistributor(BaseDistributor[ModelInputT]):
     This distributor applies JIT compilation without any device distribution.
     All shard, replicate, and unreplicate operations are no-ops.
 
+    Args:
+        use_jax_jit: Use plain JAX JIT for functional steps accepting only pytrees.
+            Consume the returned TrainState for updated batch statistics and RNGs.
+            Leave disabled for NNX graph arguments or in-place updates.
+
     Examples:
         >>> distributor = SingleDeviceDistributor()
         >>> train_step = distributor.map(my_train_function)
         >>> output = train_step(batch, state, trainer)
 
     """
+
+    def __init__(self, use_jax_jit: bool = False) -> None:
+        self._use_jax_jit = use_jax_jit
 
     def map(self, fn: _CallableT, static_argnums: Sequence[int] = ()) -> _CallableT:
         """Apply JIT compilation to a function.
@@ -153,6 +161,8 @@ class SingleDeviceDistributor(BaseDistributor[ModelInputT]):
             JIT-compiled function.
 
         """
+        if self._use_jax_jit:
+            return cast(_CallableT, jax.jit(fn, static_argnums=static_argnums))
         return cast(_CallableT, nnx.jit(fn, static_argnums=static_argnums))
 
     def reduce(self, array: _ArrayT, op: _ReduceOp = "mean") -> _ArrayT:
@@ -180,6 +190,9 @@ class DataParallelDistributor(BaseDistributor[ModelInputT]):
     Args:
         axis_name: Name for the device axis (used in reduction operations).
         num_devices: Number of devices to use. Defaults to all local devices.
+        keep_replicated: Reuse synchronized parameters and optimizer state across
+            batches. Requires a training step with identical updates on every
+            device and callbacks that treat the state as read-only.
 
     Examples:
         >>> # Train on 4 GPUs with data parallelism
@@ -204,7 +217,9 @@ class DataParallelDistributor(BaseDistributor[ModelInputT]):
         self,
         axis_name: str = "batch",
         num_devices: int | None = None,
+        keep_replicated: bool = False,
     ) -> None:
+        self.keep_replicated = keep_replicated
         self._axis_name = axis_name
         self._num_devices = num_devices or jax.local_device_count()
 
