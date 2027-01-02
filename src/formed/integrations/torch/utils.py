@@ -125,6 +125,7 @@ def move_to_device(inputs: ModelInputT, device: Optional[Union[torch.device, str
 
     # Projections can share subtrees with the original batch used for metrics.
     # Copy containers before changing any tensor references.
+    to_cuda = device is not None and torch.device(device).type == "cuda"
     memo: dict[int, Any] = {}
 
     def _move(obj: Any) -> Any:
@@ -134,7 +135,10 @@ def move_to_device(inputs: ModelInputT, device: Optional[Union[torch.device, str
         if key in memo:
             return memo[key]
         if isinstance(obj, torch.Tensor):
-            moved = obj.to(device)
+            if to_cuda and obj.device.type == "cpu" and obj.is_pinned():
+                moved = obj.to(device, non_blocking=True)
+            else:
+                moved = obj.to(device)
         elif isinstance(obj, dict):
             moved = copy(obj)
             memo[key] = moved
@@ -253,32 +257,23 @@ def masked_pool(
             batch_indices = torch.arange(inputs.size(0), device=inputs.device)
             pooled = inputs[batch_indices, lengths.long()]
         elif method == "hier":
-            # Hierarchical pooling with sliding window
-            if window_size is None:
-                raise ValueError("window_size must be specified for hierarchical pooling")
+            if window_size is None or window_size <= 0:
+                raise ValueError("window_size must be positive for hierarchical pooling")
 
-            batch_size = inputs.size(0)
-            feature_dim = inputs.size(-1)
-            pooled_list = []
-
-            for i in range(batch_size):
-                # Get valid vectors for this sequence
-                valid_vectors = inputs[i][mask[i]]
-                seq_len = valid_vectors.size(0)
-
-                if seq_len < window_size:
-                    # If sequence is shorter than window, just take mean
-                    pooled_list.append(valid_vectors.mean(dim=0))
-                else:
-                    # Slide window and compute max of means
-                    output = torch.full((feature_dim,), float("-inf"), device=inputs.device)
-                    for offset in range(seq_len - window_size + 1):
-                        window = valid_vectors[offset : offset + window_size]
-                        window_mean = window.mean(dim=0)
-                        output = torch.maximum(output, window_mean)
-                    pooled_list.append(output)
-
-            pooled = torch.stack(pooled_list)
+            values = inputs.float() if inputs.dtype in (torch.float16, torch.bfloat16) else inputs
+            lengths = mask.sum(dim=1, keepdim=True)
+            short = values.masked_fill(~mask.unsqueeze(-1), 0).sum(dim=1) / lengths
+            if window_size > inputs.size(1):
+                pooled = short
+            else:
+                # Compact non-contiguous masks without changing the order of valid tokens.
+                order = (~mask).int().argsort(dim=1, stable=True)
+                vectors = values.gather(1, order.unsqueeze(-1).expand_as(values))
+                means = vectors.unfold(1, window_size, 1).mean(dim=-1)
+                ends = torch.arange(window_size, inputs.size(1) + 1, device=inputs.device)
+                valid = ends <= lengths
+                best = means.masked_fill(~valid.unsqueeze(-1), -torch.inf).amax(dim=1)
+                pooled = torch.where(lengths < window_size, short, best)
         else:
             raise ValueError(f"Unknown pooling method: {method}")
 

@@ -46,6 +46,58 @@ def setup_training(distributor: BaseDistributor, *callbacks: TorchTrainingCallba
     return trainer, engine
 
 
+def test_trainer_sets_mode_once_per_batch_and_restores_after_evaluation() -> None:
+    modes: list[bool] = []
+
+    class Model(Scalar):
+        def train(self, mode: bool = True):
+            modes.append(mode)
+            return super().train(mode)
+
+    loader = DataLoader(BasicBatchSampler(batch_size=1), torch.tensor)
+    model = Model()
+    trainer = TorchTrainer(train_dataloader=loader, val_dataloader=loader, max_epochs=1)
+    state = trainer.train(model, [1.0, 2.0], [3.0, 4.0])
+    assert modes == [True, True, False, True]
+    assert model.weight.grad is not None
+    assert state.get_gradient_norm() == pytest.approx(abs(model.weight.grad.item()))
+
+
+def _check_ddp_accumulation(rank: int, url: str) -> None:
+    dist.init_process_group("gloo", init_method=url, rank=rank, world_size=2, timeout=timedelta(seconds=20))
+    distributor = DistributedDataParallelDistributor(backend="gloo", rank=rank, world_size=2)
+    gradients = []
+
+    class Record(TorchTrainingCallback):
+        def on_batch_end(self, trainer: object, model: Any, state, epoch, output):
+            gradients.append(model.module.weight.grad.item())
+
+    engine = DefaultTorchTrainingEngine(
+        optimizer=lambda params: torch.optim.SGD(params, lr=0.1),
+        gradient_accumulation_steps=2,
+        ddp_no_sync=True,
+    )
+    trainer = TorchTrainer(
+        train_dataloader=DataLoader(BasicBatchSampler(batch_size=1), torch.tensor),
+        engine=engine,
+        distributor=distributor,
+        callbacks=[Record()],
+        max_epochs=1,
+    )
+    model = Scalar()
+    target = 1.0 + 2 * rank
+    state = trainer.train(model, [target] * 3)
+    # Only the first gradient is local. Both the full window and the tail synchronize.
+    assert gradients == pytest.approx([-2 * target, -4.0, -3.2])
+    assert state.pending_batches == 0
+    assert model.weight.item() == pytest.approx(0.72)
+
+
+@pytest.mark.skipif(not dist.is_gloo_available() or torch.cuda.is_available(), reason="CPU Gloo test")
+def test_ddp_syncs_at_update_and_epoch_tail(tmp_path: Path) -> None:
+    spawn(_check_ddp_accumulation, args=((tmp_path / "accum").as_uri(),), nprocs=2)
+
+
 def test_resume_during_accumulation(tmp_path: Path) -> None:
     trainer, engine = setup_training(SingleDeviceDistributor("cpu"))
     first, resumed = Scalar(), Scalar()

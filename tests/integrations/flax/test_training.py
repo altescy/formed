@@ -17,7 +17,9 @@ from formed.integrations.flax import (
     EvaluationCallback,
     FlaxTrainer,
     FlaxTrainingCallback,
+    SingleDeviceDistributor,
     StopEarly,
+    TrainState,
     determine_ndim,
     ensure_jax_array,
     require_rngs,
@@ -231,7 +233,8 @@ def test_parallel_nested_metadata_preserves_collated_size() -> None:
     assert len(inputs.info) == 6
 
 
-def test_model_inputs_exclude_ids_before_jit() -> None:
+@pytest.mark.parametrize("jit", [False, True])
+def test_model_inputs_exclude_ids_before_jit(jit: bool) -> None:
     class Batch(DataModule[DataModuleModeT, dict, "Batch[AsInstance]", "Batch[AsBatch]", "Batch[AsModelInput]"]):
         id: MetadataTransform[dict, str]
         value: ScalarTransform
@@ -242,6 +245,7 @@ def test_model_inputs_exclude_ids_before_jit() -> None:
             self.weight = nnx.Param(jax.numpy.array(1.0, dtype=jax.numpy.float32))
 
         def __call__(self, inputs: Batch[AsModelInput], params: None = None) -> RegressorOutput:
+            calls.append(1)
             assert inputs.id is None
             predictions = self.weight[...] * inputs.value
             return RegressorOutput(predictions, jax.numpy.square(predictions).mean())
@@ -268,6 +272,7 @@ def test_model_inputs_exclude_ids_before_jit() -> None:
         def clone(self) -> Self:
             return self
 
+    calls: list[int] = []
     traces: list[str] = []
     seen_ids: list[str] = []
     rows = [{"id": str(i), "value": float(i)} for i in range(8)]
@@ -288,8 +293,83 @@ def test_model_inputs_exclude_ids_before_jit() -> None:
         assert seen_ids == [str(i) for i in range(8)]
         seen_ids.clear()
         assert model.dm.batch(rows).id == [str(i) for i in range(8)]
-        evaluate_flax_model(model, Evaluator(), rows, loader, random_seed=42, batch_to_inputs=dm.model_inputs)
+        calls.clear()
+        evaluate_flax_model(model, Evaluator(), rows, loader, random_seed=42, batch_to_inputs=dm.model_inputs, jit=jit)
+        assert len(calls) == (1 if jit else 4)
         assert seen_ids == [str(i) for i in range(8)]
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_optimized_steps_preserve_training_state(parallel: bool) -> None:
+    if parallel and jax.local_device_count() < 2:
+        pytest.skip("Requires two local JAX devices")
+
+    class Model(BaseFlaxModel[jax.Array, RegressorOutput]):
+        def __init__(self, rngs: nnx.Rngs):
+            self.norm = nnx.BatchNorm(2, rngs=rngs)
+            self.dropout = nnx.Dropout(0.2, rngs=rngs)
+            self.dense = nnx.Linear(2, 1, rngs=rngs)
+
+        def __call__(self, inputs, params=None):
+            y = self.dense(self.dropout(self.norm(inputs)))
+            return RegressorOutput(y, jax.numpy.square(y).mean())
+
+    class Parallel(DataParallelDistributor):
+        replications = 0
+
+        def replicate(self, inputs):
+            if isinstance(inputs, TrainState):
+                self.replications += 1
+            return super().replicate(inputs)
+
+    class Record(FlaxTrainingCallback):
+        def on_batch_end(self, trainer: object, model: object, state, epoch, output):
+            steps.append(int(state.step))
+            assert output.predictions.shape == (4, 1)
+
+        def on_log(self, trainer: object, model: object, state, metrics, prefix=""):
+            logs.append(int(state.step))
+
+    def run(optimized: bool):
+        steps.clear()
+        logs.clear()
+        rngs = nnx.Rngs(42)
+        model = Model(rngs)
+        engine = DefaultFlaxTrainingEngine()
+        distributor = (
+            Parallel(num_devices=2, keep_replicated=optimized)
+            if parallel
+            else SingleDeviceDistributor(use_jax_jit=optimized)
+        )
+        trainer = FlaxTrainer(
+            train_dataloader=lambda data: data,
+            engine=engine,
+            distributor=distributor,
+            callbacks=[Record(), EvaluationCallback(RegressionEvaluatorForLoss())],
+            max_epochs=2,
+            logging_strategy="step",
+            logging_interval=2,
+        )
+        state = engine.create_state(rngs, trainer, model).replace(step=3)
+        rows = [jax.numpy.arange(8, dtype=float).reshape(4, 2) + i for i in range(2)]
+        result = trainer.train(model, rows, rngs=rngs, state=state)
+        assert steps == [4, 5, 6, 7]
+        assert logs == [4, 6]
+        if isinstance(distributor, Parallel):
+            assert distributor.replications == (1 if optimized else 4)
+        return result
+
+    class RegressionEvaluatorForLoss(RegressionEvaluator):
+        def update(self, inputs, output):
+            assert output.loss is not None
+            self._loss.update([float(output.loss)])
+
+    steps: list[int] = []
+    logs: list[int] = []
+    for left, right in zip(jax.tree.leaves(run(False)), jax.tree.leaves(run(True)), strict=True):
+        if jax.numpy.issubdtype(left.dtype, jax.dtypes.prng_key):
+            left, right = jax.random.key_data(left), jax.random.key_data(right)
+        numpy.testing.assert_allclose(left, right, atol=1e-6)
 
 
 class TestTrainingWithRegressor:

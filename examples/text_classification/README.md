@@ -124,6 +124,10 @@ Both workflows use `datamodule.model_inputs` for training and evaluation.
 Evaluators can access example IDs, while the Flax
 training step can reuse its compiled code when only the IDs change.
 
+For accelerator runs, try `buffer_size: 32` in the `ClassificationEvaluator`
+configuration to transfer predictions and detached losses in groups. The
+default is one batch. Calling `compute()` processes any remaining batches.
+
 | Experiment | Search | Trial workflow | Toy definitions |
 | --- | --- | --- | --- |
 | Torch | [search.jsonnet](configs/optuna_torch/search.jsonnet) | [workflow.jsonnet](configs/optuna_torch/workflow.jsonnet) | [toy_torch.jsonnet](configs/toy_torch.jsonnet) |

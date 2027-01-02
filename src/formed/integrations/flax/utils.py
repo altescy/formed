@@ -1,5 +1,4 @@
 from collections.abc import Callable, Mapping, Sequence
-from itertools import starmap
 from typing import Literal, TypeAlias, TypeVar, cast, overload
 
 import jax
@@ -59,7 +58,7 @@ def masked_pool(
             axis=-1,
         )
 
-    batch_size, sequence_length, embedding_size = embeddings.shape
+    batch_size, sequence_length, _ = embeddings.shape
 
     if normalize:
         embeddings = embeddings / (jax.numpy.linalg.norm(embeddings, axis=-1, keepdims=True) + 1e-13)
@@ -91,20 +90,24 @@ def masked_pool(
         return embeddings[batch_indices, last_positions, :]
 
     if pooling == "hier":
+        if window_size is None or window_size <= 0:
+            raise ValueError("window_size must be positive for hierarchical pooling")
 
-        def _hierarchical_pooling(vectors: jax.Array, mask: jax.Array) -> jax.Array:
-            assert window_size is not None
-            vectors = vectors[mask]
-            if len(vectors) < window_size:
-                return vectors.mean(0)
-            output: jax.Array = -jax.numpy.inf * jax.numpy.ones(embedding_size)
-            for offset in range(len(vectors) - window_size + 1):
-                window = vectors[offset : offset + window_size]
-                output = jax.numpy.maximum(output, window.mean(0))
-            return output
+        if embeddings.dtype in (jax.numpy.float16, jax.numpy.bfloat16):
+            embeddings = embeddings.astype(jax.numpy.float32)
+        lengths = mask.sum(axis=1, keepdims=True)
+        short = jax.numpy.where(mask[..., None], embeddings, 0).sum(axis=1) / lengths
+        if window_size > sequence_length:
+            return short
 
-        output: jax.Array = jax.numpy.array(list(starmap(_hierarchical_pooling, zip(embeddings, mask))))
-        return output
+        # A stable partition keeps holes out of windows without dynamic boolean indexing.
+        order = jax.numpy.argsort(jax.numpy.logical_not(mask), axis=1, stable=True)
+        vectors = jax.numpy.take_along_axis(embeddings, order[..., None], axis=1)
+        sums = jax.lax.reduce_window(vectors, 0.0, jax.lax.add, (1, window_size, 1), (1, 1, 1), "VALID")
+        valid = jax.numpy.arange(window_size, sequence_length + 1) <= lengths
+        means = cast(jax.Array, sums) / window_size
+        best = jax.numpy.where(valid[..., None], means, -jax.numpy.inf).max(axis=1)
+        return jax.numpy.where(lengths < window_size, short, best)
 
     raise ValueError(
         f"pooling must be one of 'mean', 'max', 'min', 'sum', 'hier', 'first', or 'last', but got {pooling}"

@@ -115,6 +115,10 @@ class TorchTrainingEngine(abc.ABC, Registrable, Generic[ModelInputT, ModelOutput
         """
         raise NotImplementedError
 
+    def should_sync_gradients(self, state: TrainState) -> bool:
+        """Whether the next non-final batch requires DDP gradient synchronization."""
+        return True
+
     def flush_gradients(self, state: TrainState) -> None:
         """Apply any unfinished accumulation before end-of-epoch evaluations."""
 
@@ -171,6 +175,9 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
         params: Optional additional parameters to pass to the model during training.
         dtype: Data type for mixed precision training (`"float32"`, `"float16"`, `"bfloat16"`).
         grad_scaler: Gradient scaler for mixed precision training.
+        ddp_no_sync: Defer DDP gradient synchronization until an optimizer update.
+            During accumulation, gradients are local to each rank. Save and restore
+            mid-window checkpoints on each rank when enabling this option.
 
     Examples:
         >>> # Basic usage with optimizer
@@ -207,6 +214,7 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
         params: ModelParamsT | None = None,
         dtype: Literal["float32", "float16", "bfloat16"] | None = None,
         grad_scaler: Lazy[torch.amp.grad_scaler.GradScaler | IGradScaler] | IGradScaler | None = None,
+        ddp_no_sync: bool = False,
     ) -> None:
         assert dtype in (None, "float32", "float16", "bfloat16"), (
             "dtype must be one of None, 'float32', 'float16', or 'bfloat16'"
@@ -223,6 +231,7 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
         self._params = params
         self._dtype = getattr(torch, dtype) if dtype is not None else None
         self._grad_scaler = grad_scaler
+        self._ddp_no_sync = ddp_no_sync
 
     def create_state(
         self,
@@ -286,8 +295,9 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
     ) -> ModelOutputT:
         del trainer
 
-        # Set model to training mode
-        state.model.train()
+        # The trainer already switches modes. Handle standalone engine calls too.
+        if not state.model.training:
+            state.model.train()
 
         # Zero gradients at the start of accumulation cycle
         if state.pending_batches == 0:
@@ -327,6 +337,9 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
         if state.pending_batches >= self._gradient_accumulation_steps:
             self.flush_gradients(state)
         return output
+
+    def should_sync_gradients(self, state: TrainState) -> bool:
+        return not self._ddp_no_sync or state.pending_batches + 1 >= self._gradient_accumulation_steps
 
     def flush_gradients(self, state: TrainState) -> None:
         if not state.pending_batches:
@@ -370,8 +383,8 @@ class DefaultTorchTrainingEngine(TorchTrainingEngine[ModelInputT, ModelOutputT, 
     ) -> ModelOutputT:
         del trainer
 
-        # Set model to eval mode
-        state.model.eval()
+        if state.model.training:
+            state.model.eval()
 
         # Standard PyTorch evaluation step
         with torch.no_grad():
